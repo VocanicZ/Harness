@@ -21,10 +21,13 @@ pin_host_home "$ROOT/host"
 export HARNESS_GH_RATE_GUARD=0 HARNESS_EVENTS_FILE="$ROOT/events.jsonl"
 mkdir -p "$HARNESS_FLEETS_DIR"
 
-# fleet <name> <config body> — a fixture project with a dead worker pid file (so a roll starts it); prints its .harness dir
+# arm <.harness dir> — a LIVE worker on an older engine in worker-1.pid, so a roll stops it and starts the fleet (#1270: a fleet
+# whose pid files are all dead was down, and a roll leaves it down)
+arm(){ ( cd "$ROOT" && ENGINE_DIR="$ROOT/old-engine" exec sleep 600 ) >/dev/null 2>&1 & echo $! > "$1/run/worker-1.pid"; }
+# fleet <name> <config body> — a fixture project with a live old-engine worker (so a roll starts it); prints its .harness dir
 fleet(){ local d="$ROOT/$1/.harness"; mkdir -p "$d/run" "$d/checkouts" "$d/worktrees"
   printf '%s\n' "$2" > "$d/config"
-  ( exit 0 ) & local dead=$!; wait "$dead" 2>/dev/null; echo "$dead" > "$d/run/worker-1.pid"
+  arm "$d"
   echo "$d"; }
 A="$(fleet a ': "${HARNESS_REPO:=acme/a}"
 : "${HARNESS_SESS_PREFIX:=fa}"
@@ -93,7 +96,7 @@ echo "=== 4. fleet C (no binary configured), then the seams that must survive ==
   source "$REAL/scripts/roll.sh"; fleet_roll "$C" "$REAL" "$STUB" 0 ) >/dev/null 2>&1
 assert_eq "$(loaded "$C" claude_bin)" "claude" "fleet C gets the engine default, not A's wrapper"
 assert_path_eq "$(got "$C" HARNESS_HOME)" "$ROOT/host" "HARNESS_HOME (a path seam) still reaches the start"   # #1105: C:/x on Windows (export_native_paths), the same place as /c/x
-: > "$LOG"; touch "$C/run/PAUSED"
+: > "$LOG"; touch "$C/run/PAUSED"; arm "$C"
 ( unset_inherited_config; export HARNESS_HOME="$ROOT/host" STATE_DIR="$A" ENGINE_DIR="$REAL"; source "$REAL/scripts/lib.sh" >/dev/null 2>&1
   source "$REAL/scripts/roll.sh"; fleet_roll "$C" "$REAL" "$STUB" 0 ) >/dev/null 2>&1
 assert_eq "$(got "$C" HARNESS_START_KEEP_PAUSE)" "1" "a paused fleet's roll still passes HARNESS_START_KEEP_PAUSE=1"

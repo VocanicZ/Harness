@@ -4,6 +4,11 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### `harness update` no longer starts a fleet that was down (#1270)
+
+- After a host reboot, crash or OOM kill, `run/worker-*.pid` still names dead pids (`harness stop`, which removes them, never ran). `fleet_roll` read every dead pid file as "relaunch this worker", so `harness update` (fleet-migrate `--all`) and supervise's auto-update started fleets that had been down. A roll now never changes run status: a fleet with no live worker at roll entry and nothing stopped by the roll is left down. A caller that stopped the workers itself asks for the relaunch with `ROLL_RELAUNCH=1`: fleet-migrate's fresh migration, and supervise's rollback for the fleets whose workers the bad release killed.
+- Tests: new `test/test_roll_down_fleet.sh`; `test/test_fleet_roll_env.sh` arms a live old-engine worker instead of a dead pid file.
+
 ### The docs stop calling native Windows a verified first-class host (#1268)
 
 - Owner's 2026-11-16 scope change on PRD #475: Windows verification is deferred while the Windows check host (winsma) is offline, and the PRD does not claim Windows parity when it closes. `README.md`, `docs/reference.md` (Native Windows section and the parity matrix intro) and `docs/windows-smoke.md` no longer say "first-class host", "not a reduced mode" or "PRD #475 is done"; each carries a "Windows verification deferred" note, and the guide lists the known Windows-only gaps (#1104-#1110, #1112, #1113, #1116, #1135, #1172). The parity matrix rows are unchanged.

@@ -503,16 +503,17 @@ sup_au_harness(){ local rc
     bash "$HARNESS_HOME/engine/bin/harness" "$@" >>"$SUP_LOG" 2>&1 </dev/null 8>&-; rc=$?
   trap - TERM; return $rc; }
 
-# sup_au_roll — roll the workers of every registered fleet onto the engine the link names now. Sets
-# SUP_AU_DEFERRED (workers left for a later pass: a bug claim) and SUP_AU_DEAD.
-sup_au_roll(){ local sd want res k d x name
+# sup_au_roll [dead pid files] — roll the workers of every registered fleet onto the engine the link names now. Sets
+# SUP_AU_DEFERRED (workers left for a later pass: a bug claim) and SUP_AU_DEAD. #1270: a fleet whose workers are all dead is
+# left down by fleet_roll; a fleet named in [dead pid files] (the rollback: the bad release killed them) is relaunched.
+sup_au_roll(){ local sd want res k d x name rl
   SUP_AU_DEFERRED=0 SUP_AU_DEAD=0
   want="$(realpath -m "$HARNESS_HOME/engine")"
   while read -r sd; do
-    res="$(mktemp)"
+    res="$(mktemp)"; rl=0; [[ -n ${1:-} ]] && grep -qF "$sd/run/" <<<"$1" && rl=1
     ( exec 8>&-                                   # the auto-update lock fd: a relaunched worker must never inherit it
       sup_clean_env; export STATE_DIR="$sd"
-      ROLL_RESULT="$res" ROLL_LOG=sup_log fleet_roll "$sd" "$want" "$HARNESS_HOME/engine/bin/harness" "$SUP_DRY" )
+      ROLL_RELAUNCH=$rl ROLL_RESULT="$res" ROLL_LOG=sup_log fleet_roll "$sd" "$want" "$HARNESS_HOME/engine/bin/harness" "$SUP_DRY" )
     read -r k d x <"$res"; rm -f "$res"
     SUP_AU_DEFERRED=$((SUP_AU_DEFERRED + ${d:-0})); SUP_AU_DEAD=$((SUP_AU_DEAD + ${x:-0}))
     name="$(basename "$(dirname "$sd")")"
@@ -548,7 +549,7 @@ sup_au_rollback(){ local bad=$1 prev=$2 dead=$3 cur
   cur="$(sup_rel engine_current)"
   sup_au_put tag="$cur" prev="$bad" phase=rolling roll_done=0 health=ok rolled_at="$(date +%s)"
   sup_event engine_rolled_back from="$bad" to="${cur:-unknown}" reason="workers dead $HARNESS_AUTO_UPDATE_HEALTH_S s after the update: $(tr '\n' ' ' <<<"$dead")"
-  sup_au_roll
+  sup_au_roll "$dead"
   (( SUP_AU_DEFERRED )) || sup_au_put roll_done=1
   sup_au_file_bug "$bad" "${cur:-$prev}" "$dead"
 }
