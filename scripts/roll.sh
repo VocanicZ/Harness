@@ -120,7 +120,7 @@ _roll_clean_env(){ local v
   printf -- '-u\nRUN_DIR\n-u\nCLAIMS_DIR\n-u\nPOOL_LOCK\n-u\nPAUSE_FLAG\n'; }
 
 fleet_roll(){
-  local sd="$1" want hb="$3" dry="${4:-0}" stop_only="${5:-0}" run pf pid ed lockfd killed=0 deferred=0 dead=0 victims=() keep=() line w
+  local sd="$1" want hb="$3" dry="${4:-0}" stop_only="${5:-0}" run pf pid ed lockfd killed=0 deferred=0 dead=0 live0=0 victims=() keep=() line w
   want="$(real_posix_path "$2")"; run="$sd/run"
   [[ -n ${ROLL_RESULT:-} ]] && echo "0 0 0" >"$ROLL_RESULT"
   shopt -s nullglob; local pids=("$run"/worker-*.pid); shopt -u nullglob
@@ -130,6 +130,7 @@ fleet_roll(){
   for pf in ${pids[@]+"${pids[@]}"}; do
     pid="$(cat "$pf" 2>/dev/null)"
     [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || continue
+    live0=$((live0+1))   # #1270: alive when the roll began — the fleet is running
     ed="$(_roll_proc_engine "$pid")"
     [[ -n $ed ]] || { _roll_log "WARN roll: ${pf##*/} pid $pid: ENGINE_DIR unreadable — left alone"; continue; }
     if [[ $ed == "$want" ]]; then _roll_stale_code "$pid" "$want" || continue; fi
@@ -211,6 +212,13 @@ fleet_roll(){
   for pf in ${pids[@]+"${pids[@]}"}; do
     pid="$(cat "$pf" 2>/dev/null)"; [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || dead=$((dead+1))
   done
+  # #1270: a roll never changes run status. Every worker already dead at entry and nothing stopped by this roll (host reboot,
+  # crash, OOM: stale pid files, `harness stop` never ran) = a fleet that was DOWN — leave it down. ROLL_RELAUNCH=1: the
+  # caller stopped this fleet's workers itself just before (fleet-migrate's fresh migration) and wants them back.
+  if (( dead > 0 && live0 == 0 && killed == 0 && deferred == 0 )) && [[ ${ROLL_RELAUNCH:-0} != 1 ]]; then
+    _roll_log "roll: $sd was down (no live worker) — left down, not started"
+    dead=0
+  fi
   if (( ! dry && dead > 0 )); then
     [[ -f $run/PAUSED ]] && keep=(HARNESS_START_KEEP_PAUSE=1)
     local cleanenv=(); mapfile -t cleanenv < <(_roll_clean_env)

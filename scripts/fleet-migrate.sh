@@ -67,13 +67,14 @@ FLEET_ENV=(STATE_DIR RUN_DIR TARGETS_TSV CLAIMS_DIR POOL_LOCK PAUSE_FLAG HARNESS
 # stays: fleet_roll reads its dead pid as "relaunch this worker", and start.sh overwrites it.
 stop_pidfile(){ local pf="$1" pid i; pid="$(cat "$pf" 2>/dev/null)"
   proc_alive "$pid" || return 0
+  relaunch=1   # #1270: migrate_fleet's local — this fleet was running, so the roll brings it back
   kill "$pid" 2>/dev/null
   for ((i = 0; i < 50; i++)); do proc_alive "$pid" || break; sleep 0.1; done
   proc_alive "$pid" && kill -KILL "$pid" 2>/dev/null
   echo "    killed $(basename "$pf" .pid) (pid $pid)"; }
 
 # migrate_fleet <state-dir> <start 1|0> — rc 0 fine (migrated or nothing to do), 1 a step failed.
-migrate_fleet(){ local state="$1" start="$2" out rc lockh="" pf
+migrate_fleet(){ local state="$1" start="$2" out rc lockh="" pf relaunch=0
   [[ -f "$state/config" ]] || { echo "fleet $state: no config here — skipped"; return 0; }
   mkdir -p "$state/run" 2>/dev/null
   # one migrator per fleet: a second `harness start` / update landing meanwhile would back the config up twice.
@@ -111,8 +112,9 @@ migrate_fleet(){ local state="$1" start="$2" out rc lockh="" pf
   # the relaunch is #477's fleet_roll (scripts/roll.sh): `harness start --state-dir` without --recover, a
   # paused fleet comes back paused, a fleet with no worker pid files (stopped on purpose) is skipped.
   # Run with no other fleet's keys in the environment: they would beat this fleet's config.
+  # #1270: workers stopped just above come back (ROLL_RELAUNCH); a fleet whose workers were already dead stays down.
   ( unset "${FLEET_ENV[@]}"; source "$ENGINE_DIR/scripts/roll.sh"
-    fleet_roll "$state" "$ENGINE_DIR" "$ENGINE_DIR/bin/harness" ) \
+    ROLL_RELAUNCH=$relaunch fleet_roll "$state" "$ENGINE_DIR" "$ENGINE_DIR/bin/harness" ) \
     || { echo "  relaunching the workers of $state FAILED" >&2; return 1; }
   return 0; }
 
