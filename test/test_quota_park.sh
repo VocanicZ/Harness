@@ -144,6 +144,36 @@ snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABEL
 quota_wake_tick; assert_eq "$(edits)" "0" "the file is not there: still parked"
 : > "$GATE"; quota_wake_tick; assert_eq "$(edits)" "1" "the file appeared: woken"
 
+echo "=== 5a. a file park whose job is gone is woken at once, with a comment (#1275) ==="
+gonepark(){ local f="$RUN_DIR/qpk-main-i$1.wait"; shift   # gonepark <issue> <path> [producer-pid]
+  python3 "$WL" set --file "$f" --path "$1" --deadline-s 72000 --resume redispatch ${2:+--producer-pid "$2"} >/dev/null
+  python3 - "$f" "$RUN_DIR" <<'PY'
+import json, sys
+p = sys.argv[1]; n = p.rsplit("-i", 1)[1].split(".")[0]; d = json.load(open(p)); d.update({"issue": int(n), "slug": "acme/widget", "label": "waiting-quota"}); json.dump(d, open(p, "w"))
+PY
+}
+comments(){ grep -c "^gh issue comment " "$CALLS"; }
+setup; JOB="$RUN_DIR/job"; mkdir -p "$JOB"; gonepark 222 "$JOB/drive.out.rc"
+snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABELS"
+quota_wake_tick; assert_eq "$(edits)" "0" "the job dir is there, no file: still parked"
+assert_eq "$(comments)" "0" "...and no comment"
+rm -rf "$JOB"; quota_wake_tick
+assert_eq "$(edits)" "1" "the job's directory is gone: woken on the next tick, long before the deadline"
+assert_eq "$(comments)" "1" "...with ONE comment on the issue"
+assert_ok "...saying the run died and must be restarted" grep -E '^gh issue comment 222 .*(died|gone).*(restart|start it again)' "$CALLS"
+assert_ok "...and the log names the reason" grep -qi 'producer.*gone\|gone' "$LOGF"
+setup; JOB="$RUN_DIR/job"; mkdir -p "$JOB"; gonepark 222 "$JOB/drive.out.rc" 999999
+snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABELS"
+quota_wake_tick
+assert_eq "$(edits)" "1" "a recorded producer pid that is dead, no file: woken"
+assert_ok "...with the pid in the comment" grep -q '^gh issue comment 222 .*999999' "$CALLS"
+setup; JOB="$RUN_DIR/job"; mkdir -p "$JOB"; gonepark 222 "$JOB/drive.out.rc"
+snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABELS"
+: > "$JOB/drive.out.rc"; quota_wake_tick
+assert_eq "$(edits)" "1" "the file appeared: woken as before"
+assert_eq "$(comments)" "0" "...with no 'job died' comment"
+assert_ok "...and the old reason in the log" grep -q 'its file appeared or its deadline passed' "$LOGF"
+
 echo "=== 5b. scripts/quota-park.sh itself: the handoff, one label edit, and the refusals ==="
 setup
 QB="$RUN_DIR/qbin"; QLOG="$RUN_DIR/qgh.log"; mkdir -p "$QB"; : > "$QLOG"

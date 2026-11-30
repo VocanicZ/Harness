@@ -24,6 +24,8 @@ assert_ok "the engine resumes it once with the result"      grep -qF 'resumes th
 assert_ok "other conditions: pid, path, regex"              grep -qF -- '--pid <pid>' <<<"$w"
 assert_ok "a polled run_in_background is not allowed"       grep -qF 'a Bash `run_in_background` you then keep polling' <<<"$w"
 assert_ok "the usage limit needs nothing from the lane"     grep -qF 'A usage limit needs nothing from you' <<<"$w"
+assert_ok "a parked job writes outside TMPDIR, scratchpad, worktree (#1275)" grep -qF 'must write outside `$TMPDIR`, the scratchpad and the worktree' <<<"$w"
+assert_ok "a parked job is detached from the session (#1275)" grep -qF 'detach it from the session (`setsid`/`nohup`)' <<<"$w"
 assert_ok "a queue wait parks (#1034)"                      grep -qF 'park the lane where a park exists' <<<"$w"
 assert_ok "unavoidable polling stays under 270 seconds"     grep -qF 'under 270 seconds so the cache stays warm' <<<"$w"
 

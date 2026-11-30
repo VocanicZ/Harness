@@ -1846,11 +1846,12 @@ winsma_wake_tick(){ local f="$RUN_DIR/winsma-wake.stamp" now t waiting n out rc 
 # quota_wake_tick — #1154: wake the issues parked until a long wait ends (the waiting-quota label, no agent-working). A lane whose wait
 # is hours away (`waitlib set --limit --until U`, scripts/quota-park.sh) gives its pool slot up and leaves a `resume=redispatch` spec
 # next to the label; this tick judges it, and waking is removing the label: the pool relaunches the issue as a resume (resume.md), once.
-# Ready when: a limit spec's reset time (not_before) has passed; a file spec's file appeared or its deadline passed; a label with no
+# Ready when: a limit spec's reset time (not_before) has passed; a file spec's file appeared, its deadline passed or its producer is gone
+# (#1275: the file's directory was removed, or the recorded producer pid died — the wake then comments that the run must restart); a label with no
 # spec (another host, a lost run dir) at once. AND no usage hold stands for the spec's account (claims are paused under one: a
 # woken issue could not be dispatched anyway). Staggered like every limit resume (wait_stagger_ok), so a reset does not wake the
 # whole fleet in one second. Throttled to one pass per HARNESS_QUOTA_WAKE_S (default 60) seconds; no parked issue = no gh call.
-quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf cond nb dl acct why
+quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf cond nb dl acct why chk gone
   local -A sfile=() scond=() snb=() sdl=()
   now="$(date +%s)"; t="$(cat "$f" 2>/dev/null)"
   [[ "$t" =~ ^[0-9]+$ ]] && (( now - t < ${HARNESS_QUOTA_WAKE_S:-60} )) && return 0
@@ -1863,11 +1864,13 @@ quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf c
   done < <(python3 "$WAITLIB_PY" parked --dir "$RUN_DIR" 2>/dev/null)
   for n in $waiting; do
     [[ "$n" =~ ^[0-9]+$ ]] || continue
-    sf="${sfile[$n]:-}"; cond="${scond[$n]:-}"; nb="${snb[$n]:-0}"; acct=""; why="its wait is over"
+    sf="${sfile[$n]:-}"; cond="${scond[$n]:-}"; nb="${snb[$n]:-0}"; acct=""; why="its wait is over"; gone=""
     [[ -n "$sf" ]] && acct="$(wait_spec_field "$sf" account)"
     case "$cond" in
       limit) [[ "$nb" =~ ^[0-9]+$ ]] || nb=0; (( now >= nb )) || continue; why="its usage window reset";;
-      file)  python3 "$WAITLIB_PY" check --file "$sf" >/dev/null 2>&1 || continue; why="its file appeared or its deadline passed";;
+      file)  chk="$(python3 "$WAITLIB_PY" check --file "$sf" 2>/dev/null)" || continue; why="its file appeared or its deadline passed"
+             if grep -q '"gone": true' <<<"$chk"; then   # #1275: the job the lane parked for died with its session
+               gone="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("reason",""))' <<<"$chk" 2>/dev/null)"; why="${gone:-its job is gone}"; fi;;
       "")    why="no wait spec on this host";;
       *)     continue;;
     esac
@@ -1879,7 +1882,8 @@ quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf c
       log "quota-wake: #$n — $why; $HARNESS_LABEL_WAITING_QUOTA removed, the issue is re-dispatched as a resume (#1154)"
       python3 "$WAITLIB_PY" forget --dir "$RUN_DIR" --issue "$n" 2>/dev/null
       parked_live_clear "$n"   # the park is over — the issue is claimable again at once
-      harness_event wait_done cond="${cond:-none}" resume=redispatch repo="$SLUG" issue="$n"
+      harness_event wait_done cond="${cond:-none}" resume=redispatch repo="$SLUG" issue="$n" ${gone:+reason=producer_gone}
+      [[ -n "$gone" ]] && gh issue comment "$n" -R "$SLUG" --body "The job this issue was parked for died before it finished ($gone). The run is lost: restart it when this issue resumes, and keep its files and process outside \$TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), started detached from the session (#1275)." >/dev/null 2>&1
     fi
   done
   return 0; }

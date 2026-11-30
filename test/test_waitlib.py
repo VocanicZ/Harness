@@ -24,7 +24,7 @@ def check(cond, msg):
 
 tmp = tempfile.mkdtemp(prefix="waitlib-")
 SPEC = os.path.join(tmp, "lane.wait")
-env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_") and k != "TMPDIR"}   # a lane's own TMPDIR is a reaped dir (#1275)
 env["HARNESS_WAIT_FILE"] = SPEC
 started = []
 
@@ -237,6 +237,78 @@ rc, out, _ = wl_lane("set", "--path", os.path.join(tmp, "never"), "--deadline-s"
 check(rc == 0 and "PARKED" in out and spec()["cond"] == "file" and spec()["resume"] == "redispatch", "a file wait with a 20h --deadline-s parks")
 check(wl("parked", "--dir", tmp)[1].split("\t")[4] == "file", "…and parked reports its cond as file")
 wl("forget", "--dir", tmp, "--issue", "33"); open(GHLOG, "w").close()
+
+print("== a parked file wait must not point where the session reap deletes (#1275) ==")
+troot = os.path.join(tmp, "troot"); os.makedirs(troot)
+rwt = os.path.realpath(wt)
+ck = subprocess.run("printf %s " + repr(rwt) + " | cksum | cut -d' ' -f1", shell=True, capture_output=True, text=True).stdout.strip()
+lane_tmp = os.path.join(troot, "hzt-" + ck)
+claude_scratch = os.path.join(troot, f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in rwt))
+durable = os.path.join(tmp, "durable"); os.makedirs(durable)
+rx = {"HARNESS_TMP_ROOT": troot, "TMPDIR": lane_tmp}
+open(GHLOG, "w").close()
+for label, d in (("the lane TMPDIR", lane_tmp), ("the Claude scratch dir", claude_scratch), ("the worktree", os.path.join(wt, "job"))):
+    target = os.path.join(d, "drive.out.rc")
+    rc, out, err = wl_lane("set", "--path", target, "--deadline-s", "64800", extra=rx)
+    check(rc != 0 and not os.path.exists(SPEC) and gh_calls() == [], f"a parking --path under {label} is refused: no spec, no gh call")
+    check(target in err and "session" in err and "setsid" in err and "--resume inject" in err,
+          f"…the refusal names the path, the session end, setsid and --resume inject ({label})")
+for flag in ("--log", "--rc-file"):
+    rc, out, err = wl_lane("set", "--path", os.path.join(durable, "x.rc"), flag, os.path.join(lane_tmp, "x.out"), "--deadline-s", "64800", extra=rx)
+    check(rc != 0 and not os.path.exists(SPEC) and gh_calls() == [], f"a durable --path with {flag} under the lane TMPDIR is refused too")
+rc, out, err = wl_lane("set", "--path", os.path.join(troot, "hzt-424242", "x.rc"), "--deadline-s", "64800",
+                       extra={"HARNESS_TMP_ROOT": troot, "TMPDIR": os.path.join(troot, "hzt-424242")})
+check(rc != 0 and "hzt-424242" in err, "the lane's $TMPDIR (when it is <root>/hzt-*) counts too: a path under a TMPDIR that is not the cksum one is refused")
+rc, out, err = wl_lane("set", "--path", os.path.join(lane_tmp, "x.rc"), "--deadline-s", "64800", "--resume", "inject", extra=rx)
+check(rc == 0 and "PARKED" not in out and spec()["resume"] == "inject", "--resume inject under the lane TMPDIR still works: the session stays alive")
+rc, out, err = wl_lane("set", "--path", os.path.join(lane_tmp, "x.rc"), "--deadline-s", "600", extra=rx)
+check(rc == 0 and "PARKED" not in out, "a short wait under the lane TMPDIR still works: it does not park")
+rc, out, err = wl_lane("set", "--path", os.path.join(durable, "x.rc"), "--log", os.path.join(durable, "x.out"), "--deadline-s", "64800", extra=rx)
+check(rc == 0 and "PARKED" in out and spec()["resume"] == "redispatch", "a parking --path on a durable dir still parks")
+wl("forget", "--dir", tmp, "--issue", "33"); open(GHLOG, "w").close()
+
+print("== a file wait whose producer is gone is done (#1275) ==")
+job = os.path.join(tmp, "gonejob"); os.makedirs(job)
+target = os.path.join(job, "drive.out.rc")
+wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject")
+rc, out, _ = wl("check")
+check(rc == 1 and json.loads(out)["done"] is False, "a live producer dir, no pid, no file yet: pending (as before)")
+shutil.rmtree(job)
+rc, out, _ = wl("check")
+j = json.loads(out)
+check(rc == 0 and j["done"] is True and "producer" in j["reason"] and "gone" in j["reason"] and "appeared" not in j["reason"] and j.get("gone") is True,
+      "the watched file's parent directory was removed: done at once, reason says the producer is gone")
+os.makedirs(job)
+wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", "999999")
+check(spec().get("producer_pid") == 999999, "set --producer-pid records the producer pid")
+rc, out, _ = wl("check")
+j = json.loads(out)
+check(rc == 0 and j["done"] is True and "999999" in j["reason"] and j.get("gone") is True, "a recorded producer pid that is dead and no file: done, reason names the pid")
+with open(target, "w") as f:
+    f.write("0\n")
+rc, out, _ = wl("check")
+check(rc == 0 and "appeared" in json.loads(out)["reason"] and not json.loads(out).get("gone"), "…but once the file is there the old reason holds (file appeared)")
+os.unlink(target)
+live = subprocess.Popen(["sleep", "30"])
+try:
+    wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", str(live.pid))
+    rc, out, _ = wl("check")
+    check(rc == 1 and json.loads(out)["done"] is False, "a live producer pid, no file: pending")
+finally:
+    live.kill(); live.wait()
+wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", "999999")
+s0 = spec(); s0["pidns"] = "pid:[4026539999]"
+with open(SPEC, "w") as f:
+    json.dump(s0, f)
+rc, out, _ = wl("check")
+check(rc == 1 and json.loads(out)["done"] is False, "a producer pid from a foreign pid namespace is not judged dead: waits for its file or deadline")
+s0["deadline"] = time.time() - 5
+with open(SPEC, "w") as f:
+    json.dump(s0, f)
+rc, out, _ = wl("check")
+check(rc == 0 and "deadline" in json.loads(out)["reason"], "…and its deadline still ends it")
+shutil.rmtree(job); os.makedirs(job)
+wl("clear")
 
 with open(os.path.join(wt, "dirty"), "w") as f:
     f.write("y")
