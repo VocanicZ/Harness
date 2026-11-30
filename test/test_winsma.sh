@@ -595,6 +595,8 @@ gh_stub(){ gh(){ local n="$3"; echo "gh $*" >>"$T/gh.log"
       *"--json labels"*) cat "$T/labels.$n" 2>/dev/null;;
     esac; return 0; }; }
 age_ticket(){ touch -d "${2:-56} hours ago" "$WS_C"/hx-queue/*-"$1"; }
+# qwait <issue> — wait (bounded) until <issue> has a ticket: a background ws_lock needs a few ssh round trips first, and a Windows host is slow (#1273)
+qwait(){ local i; for i in $(seq 1 60); do ws_call r_queue_state | awk '{print $2}' | grep -qx "$1" && return 0; sleep 0.5; done; return 1; }
 ( fresh_env; gh_stub; export WS_OWNER_LIVE_CMD=false
   ws_call r_queue_join 1120 hzhn-harness-i1120 999999 >/dev/null; sleep 0.05; ws_call r_queue_join 1107 parked-1107 - >/dev/null
   age_ticket 1120
@@ -641,9 +643,38 @@ age_ticket(){ touch -d "${2:-56} hours ago" "$WS_C"/hx-queue/*-"$1"; }
   finish ) || rc=1
 ( fresh_env; gh_stub; export WS_OWNER_LIVE_CMD=false WS_REPO=acme/widget   # lock.sh's own drop has the same weakness
   ws_call r_queue_join 1108 parked-1108 - >/dev/null; age_ticket 1108 5; echo waiting-winsma >"$T/labels.1108"
-  ws_lock 222 lane-b $$ >/dev/null 2>&1 & lp=$!; sleep 1.5
+  ws_lock 222 lane-b $$ >/dev/null 2>&1 & lp=$!; qwait 222
   assert_eq "$(ws_call r_queue_state | awk '{print $2}' | tr '\n' ' ')" "1108 222 " "ws_lock does not drop a stale ticket of an issue that is still parked"
   kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null
+  finish ) || rc=1
+# #1273: a pid recorded in another pid namespace means nothing; pid 1 (the sandbox init) is always "live" to kill -0
+( fresh_env; unset WS_OWNER_LIVE_CMD
+  assert_no "ws_owner_live - 1 is never live (pid 1 is a namespace init, not a lane)" ws_owner_live - 1
+  assert_no "ws_owner_live - 0 is never live" ws_owner_live - 0
+  assert_ok "(control) ws_owner_live - \$\$ is live" ws_owner_live - $$
+  finish ) || rc=1
+( fresh_env; gh_stub; unset WS_OWNER_LIVE_CMD; export WS_REPO=acme/widget WS_POLL_MIN=1 WS_POLL=1
+  ws_call r_queue_join 1116 hzhn-harness-i1116 1 >/dev/null; age_ticket 1116 338
+  WS_LOCK_TIMEOUT=60 ws_lock 222 lane-b $$ >"$T/out" 2>&1; assert_eq "$?" "0" "ws_lock takes the free lock past a stale pid-1 head ticket of an OPEN, unparked issue with no session"
+  assert_eq "$(grep -c 'dropping it' "$T/out")" "1" "...logging one dropping line"
+  assert_eq "$(ws_call r_queue_state | awk '{print $2}' | tr '\n' ' ')" "" "...and the queue is empty"
+  finish ) || rc=1
+( fresh_env; gh_stub; export WS_OWNER_LIVE_CMD=true WS_REPO=acme/widget WS_POLL_MIN=1 WS_POLL=1
+  ws_call r_queue_join 1116 hzhn-harness-i1116 $$ >/dev/null; echo CLOSED >"$T/state.1116"
+  WS_LOCK_TIMEOUT=60 ws_lock 222 lane-b $$ >"$T/out" 2>&1; assert_eq "$?" "0" "ws_lock drops a FRESH head ticket of a CLOSED issue even when its lane reads live, and takes the lock"
+  assert_eq "$(grep -c 'dropping it' "$T/out")" "1" "...exactly one dropping line"
+  grep -q '#1116' "$T/out" && grep -q 'hzhn-harness-i1116' "$T/out" && grep -q 'its issue is closed' "$T/out"; assert_eq "$?" "0" "...naming the issue, its session and the reason"
+  finish ) || rc=1
+( fresh_env; gh_stub; export WS_OWNER_LIVE_CMD=true; unset WS_REPO HARNESS_REPO
+  ws_call r_queue_join 1116 hzhn-harness-i1116 $$ >/dev/null; echo CLOSED >"$T/state.1116"
+  WS_LOCK_TIMEOUT=3 ws_lock 222 lane-b $$ >/dev/null 2>&1; assert_eq "$?" "1" "with no repo known, ws_lock does not take the lock past a fresh live-lane ticket (it times out)"
+  assert_eq "$(ws_call r_queue_state | awk '{print $2}' | tr '\n' ' ')" "1116 " "...and the ticket is not dropped as closed (unknown is never closed)"
+  finish ) || rc=1
+( fresh_env; gh_stub; unset WS_OWNER_LIVE_CMD; export WS_REPO=acme/widget WS_POLL_MIN=1 WS_POLL=1   # the report's scenario
+  ws_call r_queue_join 1116 hzhn-harness-i1116 1 >/dev/null; age_ticket 1116 338; echo CLOSED >"$T/state.1116"
+  WS_LOCK_TIMEOUT=60 ws_lock 1215 lane-1215 $$ >"$T/out" 2>&1 & lp=$!; wait "$lp"; assert_eq "$?" "0" "a pid-1 stale CLOSED head ticket: ws_lock (in the background, as the report ran it) takes the lock"
+  assert_eq "$(ws_call r_queue_state | awk '{print $2}' | tr '\n' ' ')" "" "...and the queue ends empty"
+  assert_eq "$(ws_call r_lock_state | head -1 | awk '{print $1}')" "held" "...held by the caller"
   finish ) || rc=1
 
 echo "# park: turn is one round trip (#1172)"

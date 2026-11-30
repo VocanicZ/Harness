@@ -306,7 +306,12 @@ The rules the helpers enforce, all from PRD #475's "Verification on winsma":
   (`WS_REPO`, set by the engine; tickets carry no repo, so with none known this rule is skipped), or when its refresh is older than
   `WS_STALE_SEC`, its lane is gone and it is **not a parked issue**. A parked ticket has no lane and is stale after an engine outage
   or a run of timeouts, so a ticket of an issue that still carries `waiting-winsma` (or is in the tick's parked set,
-  `WS_PARKED_ISSUES`) is never dropped as dead, by `turn` or by `lock`. Each drop logs one line naming the issue and its session,
+  `WS_PARKED_ISSUES`) is never dropped as dead, by `turn` or by `lock`. **`lock` drops a closed issue's ticket too** (#1273): a lane
+  that runs `winsma.sh run` calls `lock`, and a closed issue's ticket ahead of it is dropped whatever its age or its lane's state (the repo
+  is `WS_REPO`, else the `HARNESS_REPO` a lane has exported; with neither, nothing is taken as closed). **A recorded pid of 0 or 1 is never taken
+  as proof that a lane is live**: inside a lane's pid namespace (bwrap `--unshare-pid`) pid 1 is the sandbox's own init, so `kill -0 1`
+  always succeeds, and a ticket recorded with it would otherwise look live to every other sandboxed lane for ever; the check falls
+  through to the session lookup instead. Each drop logs one line naming the issue and its session,
   and the same call re-reads the queue, so the waiter behind it is woken in that tick. When the
   ticket is first in the queue and the lock is free (or its holder's heartbeat is stale and the lane gone), the engine removes
   the label and the issue is dispatched once, as a resume (`resume.md`, from the pushed branch). That lane's `lock` then

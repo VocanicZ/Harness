@@ -18,7 +18,9 @@
 # the session; the engine re-dispatches it as a resume once the ticket is next.
 ws_owner_live(){ local session="$1" pid="$2"
   if [[ -n "${WS_OWNER_LIVE_CMD:-}" ]]; then $WS_OWNER_LIVE_CMD "$session" "$pid"; return; fi
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && return 0
+  # pid 0 and 1 never identify a lane (#1273): inside a lane's pid namespace (bwrap --unshare-pid) pid 1 is the sandbox init, so kill -0 1 always
+  # succeeds; a pid recorded in another namespace means nothing. Unknown, not live: fall through to the session check.
+  [[ "$pid" =~ ^[0-9]+$ ]] && (( 10#$pid > 1 )) && kill -0 "$pid" 2>/dev/null && return 0
   [[ -n "$session" && "$session" != - ]] && command -v tmux >/dev/null 2>&1 && tmux has-session -t "$session" 2>/dev/null && return 0
   return 1; }
 # ws_owner_active <session> <host_pid> — the lane's session is mid-turn (#1040). A lane that cannot be read (no tmux, no pane, no busy pattern)
@@ -78,8 +80,12 @@ ws_lock(){ local issue="$1" session="${2:-${WS_LANE_SESSION:-lane-$1}}" pid="${3
     dead=0
     while read -r q qn qi qs qp qw qa; do   # a dead waiter must not block the line: refresh stale AND its lane gone
       [[ "$q" == q ]] || continue
-      (( qa > stale )) && [[ "$qi" != "$issue" ]] && ! ws_owner_live "$qs" "$qp" && ! ws_ticket_parked "$qi" "$qs" \
-        && { ws_log "lock: queue ticket of #$qi ($qs) is ${qa}s stale and its lane is gone; dropping it"; ws_call r_queue_drop "$qn" "$stale" && dead=1; }
+      [[ "$qi" != "$issue" ]] || continue
+      if ws_issue_closed "$qi"; then   # #1273: a closed issue's ticket goes whatever its age or its lane's state (as turn does, #1172)
+        ws_log "lock: queue ticket of #$qi ($qs): its issue is closed; dropping it"; ws_call r_queue_drop "$qn" -1 && dead=1
+      elif (( qa > stale )) && ! ws_owner_live "$qs" "$qp" && ! ws_ticket_parked "$qi" "$qs"; then
+        ws_log "lock: queue ticket of #$qi ($qs) is ${qa}s stale and its lane is gone; dropping it"; ws_call r_queue_drop "$qn" "$stale" && dead=1
+      fi
     done <<<"$info"
     (( dead )) && { info="$(ws_call r_lock_info)" || { ws_die "could not read the lock"; return 1; }; }
     ws_call r_lock_take "$issue" "$session" "$pid"; rc=$?
