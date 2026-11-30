@@ -15,11 +15,12 @@ The spec is one JSON file, $HARNESS_WAIT_FILE (the engine puts it in the lane's 
                       start <command> detached (own session, output to --log, exit code to <log>.rc) and write the
                       spec "its wrapper process exited". The one command a lane needs; then it ends its turn.
   waitlib.py set   --deadline-s N [--file F] [--what T] [--log F] [--rc-file F]
-                   (--pid P | --path F | --regex R --log F | --winsma ISSUE | --limit [--until EPOCH])
+                   (--pid P | --path F [--producer-pid P] | --regex R --log F | --winsma ISSUE | --limit [--until EPOCH])
                       write a spec for a job the lane started itself. --pid: the process exits; --path: the file
                       appears; --regex: a line of --log (from now on) matches; --winsma: that issue's ticket is first
                       in the winsma queue (the engine asks the host); --limit: the usage limit has cleared (a --deadline-s that ends
-                      before --until is refused, #1100: omit it and the park waits for the reset).
+                      before --until is refused, #1100: omit it and the park waits for the reset). A --path wait is done early, "producer gone"
+                      (#1275), when its file's parent directory no longer exists or the --producer-pid is dead with no file.
   waitlib.py check [--file F]      JSON: {"done", "reason", "rc", "tail", "what"}; exit 0 done, 1 pending, 2 no spec,
                                    3 the condition is the engine's to judge (winsma, limit)
   waitlib.py fire  [--file F] [--satisfied REASON]
@@ -36,7 +37,8 @@ A long wait PARKS the lane (#1154): `set --limit --until U` (or `set --path F`) 
 HARNESS_QUOTA_PARK_MIN_S (default 2h) away, from an implementation lane, writes the spec with `resume=redispatch` and posts the
 handoff / swaps `agent-working` for `waiting-quota` (scripts/quota-park.sh): the lane's session ends, its pool slot is free, and the
 engine re-dispatches the issue once the wait is over (quota_wake_tick). `--resume inject` keeps the slot instead; a shorter wait does
-by itself. A park refuses (nothing written) while the worktree is dirty or unpushed.
+by itself. A park refuses (nothing written) while the worktree is dirty or unpushed, or (#1275) when a --path / --log / --rc-file lies under
+a directory the session's end removes (the lane TMPDIR, the Claude scratch dir, the worktree): the job would die with the session.
 
 Conditions: pid | file | regex | winsma | limit. `resume` is `inject` (the lane stays alive; the message is its next
 turn) or `redispatch` (the lane's session ended and the issue was handed back — winsma.sh park, #1034: the engine
@@ -161,6 +163,22 @@ def condition_text(spec):
     return str(c)
 
 
+def producer_gone(spec):
+    """#1275: why a `file` wait can never be satisfied, or "". The job that writes the file lived under the session that parked
+    (its directory is removed with the session, its process dies with it): (a) the watched file's parent directory no longer
+    exists; (b) the producer pid recorded by `set --producer-pid` is dead. A pid from another pid namespace (#1228) is not judged."""
+    p = spec.get("path")
+    if not p:
+        return ""
+    parent = os.path.dirname(p)
+    if parent and not os.path.isdir(parent):
+        return f"producer gone: {parent} no longer exists, so {p} can never appear"
+    pid = spec.get("producer_pid")
+    if isinstance(pid, int) and pid > 1 and not foreign_pidns(spec) and not pid_alive(pid):
+        return f"producer gone: pid {pid} is dead and {p} did not appear"
+    return ""
+
+
 def evaluate(spec, t=None):
     """Judge the condition. -> {"done": bool, "reason": text, "external": bool} — `external` when the engine judges it
     (winsma, limit); the deadline still applies to those."""
@@ -177,6 +195,9 @@ def evaluate(spec, t=None):
     elif c == "file":
         if spec.get("path") and os.path.exists(spec["path"]):
             return {"done": True, "reason": condition_text(spec), "external": False}
+        gone = producer_gone(spec)
+        if gone:
+            return {"done": True, "reason": gone, "external": False, "gone": True}
     elif c == "regex":
         try:
             rx = re.compile(spec.get("regex") or "")
@@ -264,6 +285,66 @@ def should_park(spec, a):
     return w > 0 and w - now() > quota_park_min_s()
 
 
+def _cksum(data):
+    """POSIX `cksum` of <data> (bytes), as lib.sh's lane_tmpdir computes it: CRC-32 (poly 0x04C11DB7, MSB first) over the bytes and
+    the length, complemented."""
+    crc = 0
+    for b in data + len(data).to_bytes((len(data).bit_length() + 7) // 8 or 1, "little"):
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) if crc & 0x80000000 else (crc << 1)
+            crc &= 0xFFFFFFFF
+    return (~crc) & 0xFFFFFFFF
+
+
+def reaped_dirs():
+    """#1275: [(what, dir)] the session reap (remove_session_worktrees in scripts/lib.sh) removes when a parked lane's session ends:
+    the lane TMPDIR (lane_tmpdir: <tmp root>/hzt-<cksum of the worktree path>, and this process's $TMPDIR when it is one), the Claude
+    scratch dir (<tmp root>/claude-<uid>/<worktree path, every non-alnum as '-'>) and the worktree. Keep it in step with lib.sh."""
+    root = os.environ.get("HARNESS_TMP_ROOT") or "/tmp"
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    wds = []
+    for w in (top, os.path.realpath(top) if top else "", os.environ.get("HARNESS_WORKTREE", "")):
+        if w and w not in wds:
+            wds.append(w)
+    out = []
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for w in wds:
+        out.append(("the worktree", w))
+        out.append(("the lane TMPDIR", f"{root}/hzt-{_cksum(w.encode())}"))
+        if uid is not None:
+            out.append(("the Claude scratch dir", f"{root}/claude-{uid}/{re.sub('[^A-Za-z0-9]', '-', w)}"))
+    tmpdir = os.environ.get("TMPDIR", "")
+    if tmpdir and os.path.dirname(tmpdir.rstrip("/")) == root.rstrip("/") and os.path.basename(tmpdir.rstrip("/")).startswith("hzt-"):
+        out.append(("the lane TMPDIR", tmpdir))
+    return out
+
+
+def _under(p, d):
+    p, d = os.path.realpath(p), os.path.realpath(d)
+    return p == d or p.startswith(d.rstrip(os.sep) + os.sep)
+
+
+def refuse_reaped(spec, a):
+    """#1275: a parking file wait must not watch (or write its --log / --rc-file under) a dir the session reap deletes, nor a job
+    that dies with the session: it would never see its file and the issue would sit parked until the deadline."""
+    paths = [("--path", spec.get("path")), ("--log", a.log), ("--rc-file", a.rc_file)]
+    dirs = reaped_dirs()
+    for flag, p in paths:
+        if not p:
+            continue
+        for what, d in dirs:
+            if _under(p, d):
+                sys.exit(f"waitlib set: {flag} {p} is under {what} ({d}), which is removed when this session ends, and this wait parks the "
+                         f"lane (ends the session): the job and its rc file would be deleted with it and nothing would ever wake the issue "
+                         f"(#1275). Put the job, its log and its rc file somewhere that outlives the session (a $RUN_DIR-owned or other durable "
+                         f"directory, not $TMPDIR, the scratchpad or the worktree), start it detached (`setsid`/`nohup`), and pass its pid with "
+                         f"--producer-pid; or keep your slot with --resume inject.")
+
+
 def do_park(path, spec):
     """Hand the issue back: the spec (resume=redispatch) is written first, then scripts/quota-park.sh posts the handoff and swaps the
     labels. A refusal (dirty or unpushed worktree, gh failed) removes the spec again: the lane keeps its slot and its session."""
@@ -301,7 +382,8 @@ def cmd_set(a):
     if a.pid is not None:
         spec = new_spec(a, "pid", pid=a.pid, **_pidns_kw())
     elif a.path is not None:
-        spec = new_spec(a, "file", path=os.path.abspath(a.path))
+        spec = new_spec(a, "file", path=os.path.abspath(a.path),
+                        **({"producer_pid": a.producer_pid, **_pidns_kw()} if a.producer_pid else {}))
     elif a.regex is not None:
         if not a.log:
             sys.exit("waitlib set: --regex needs --log")
@@ -324,6 +406,8 @@ def cmd_set(a):
                      f"ends {int(a.until - now() - clamp_deadline_s(a.deadline_s))}s before it); omit --deadline-s")
         spec = new_spec(a, "limit", not_before=a.until or 0, account=a.account or "")
     if should_park(spec, a):
+        if spec.get("cond") == "file":
+            refuse_reaped(spec, a)
         return do_park(path, spec)
     write_spec(path, spec)
     print(f"wait set: {spec['what']}; deadline {time.strftime('%H:%M:%S', time.localtime(spec['deadline'])) if spec['deadline'] else 'none'}. "
@@ -381,7 +465,7 @@ def cmd_check(a):
         print(json.dumps({"done": False, "reason": "no wait spec"})); return 2
     ev = evaluate(spec)
     out = {"done": ev["done"], "reason": ev["reason"], "what": spec.get("what"), "cond": spec.get("cond"),
-           "rc": read_rc(spec), "tail": tail_of(spec.get("log"))}
+           "rc": read_rc(spec), "tail": tail_of(spec.get("log")), "gone": bool(ev.get("gone"))}
     print(json.dumps(out))
     if ev["done"]:
         return 0
@@ -485,7 +569,7 @@ def build():
         p.add_argument("--rc-file")
         p.add_argument("--resume", choices=("inject", "redispatch"))
     s = sub.add_parser("set"); common(s)
-    s.add_argument("--pid", type=int); s.add_argument("--path"); s.add_argument("--regex")
+    s.add_argument("--pid", type=int); s.add_argument("--path"); s.add_argument("--producer-pid", type=int); s.add_argument("--regex")
     s.add_argument("--winsma", type=int); s.add_argument("--limit", action="store_true")
     s.add_argument("--until", type=float); s.add_argument("--account"); s.add_argument("--slug"); s.add_argument("--label")
     s.set_defaults(fn=cmd_set)

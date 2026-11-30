@@ -4,6 +4,12 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### A parked file wait can no longer destroy the job it waits for, and a dead job wakes the issue (#1275)
+
+- A lane that parked on `waitlib set --path` with the job's output under the lane `TMPDIR`, the Claude scratchpad or its worktree lost the job when the session ended: the session reap removes all three. Nothing noticed, and the issue sat under `waiting-quota` until the deadline (about 18h of an idle fleet on #1215). `waitlib set` now refuses a parking `--path` / `--log` / `--rc-file` under those directories (nothing written, no label change) and names the way out: a durable directory plus a detached job, or `--resume inject`.
+- A `cond=file` wait is now done, with a "producer gone" reason, when its file's parent directory no longer exists or the new `--producer-pid` is dead and the file has not appeared (a pid from another pid namespace is never judged). `quota_wake_tick` wakes the issue on the next tick and comments that the run died and must be restarted. `prompts/_long_waits.md` tells lanes where a parked job must write.
+- Tests: `test/test_waitlib.py`, `test/test_quota_park.sh` (section 5a), `test/test_prompt_long_waits.sh`.
+
 ### `harness update` no longer starts a fleet that was down (#1270)
 
 - After a host reboot, crash or OOM kill, `run/worker-*.pid` still names dead pids (`harness stop`, which removes them, never ran). `fleet_roll` read every dead pid file as "relaunch this worker", so `harness update` (fleet-migrate `--all`) and supervise's auto-update started fleets that had been down. A roll now never changes run status: a fleet with no live worker at roll entry and nothing stopped by the roll is left down. A caller that stopped the workers itself asks for the relaunch with `ROLL_RELAUNCH=1`: fleet-migrate's fresh migration, and supervise's rollback for the fleets whose workers the bad release killed.
