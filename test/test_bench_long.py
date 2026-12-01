@@ -82,7 +82,9 @@ def test_the_reference_is_the_seed_plus_the_seven_commands():
 
 def test_the_hidden_tests_pass_on_the_reference_and_fail_on_the_seed_for_the_new_commands():
     ref = grade(os.path.join(LONG, "reference"))
-    assert ref["failed"] == 0 and ref["total"] >= 80 and ref["details"]["install"] == "pip", ref["details"].get("error")
+    why = (ref["details"].get("install"), ref["details"].get("error"),
+           [(t["id"], t.get("message", "")[:300]) for t in ref["details"]["tests"] if t["status"] != "passed"][:5])   # #1281: say what failed
+    assert ref["failed"] == 0 and ref["total"] >= 80 and ref["details"]["install"] == "pip", why
     assert ref["fuzz"]["fuzz_divergences"] == 0 and ref["fuzz"]["fuzz_cases"] == 30
     seed = grade(os.path.join(LONG, "seed"))
     failed = {t["id"].split(".")[0] for t in seed["details"]["tests"] if t["status"] != "passed"}
@@ -100,6 +102,21 @@ def test_the_shape_is_seven_independent_issues_on_one_module_and_the_brief_has_a
     for needle in ("hidden", "reference", "fixture-long", "TABULA_CMD"):
         assert needle not in brief, needle
     assert "tabula/engine.py" in brief
+
+
+def test_a_reference_that_times_out_is_a_fuzz_error_not_agreement():   # #1281
+    hang = [sys.executable, "-c", "import time; time.sleep(30)"]
+    saved = fuzz.RUN_TIMEOUT, fuzz.REFERENCE_TIMEOUT
+    fuzz.RUN_TIMEOUT = fuzz.REFERENCE_TIMEOUT = 1
+    try:
+        try:
+            fuzz.run(hang, dict(os.environ), cases=2, reference=(hang, dict(os.environ)))
+        except SystemExit as exc:
+            assert "the reference itself" in str(exc), exc
+        else:
+            raise AssertionError("a reference that timed out was scored as a comparison")
+    finally:
+        fuzz.RUN_TIMEOUT, fuzz.REFERENCE_TIMEOUT = saved
 
 
 def test_the_fuzz_finds_nothing_on_the_reference_and_finds_a_planted_bug():

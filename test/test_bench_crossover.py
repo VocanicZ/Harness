@@ -7,7 +7,7 @@ when a stated size brackets them and never from the file being rewritten (so a s
 README section and tier.toml are written and `--check` finds them stale; the medium fixture is registered, sized and
 shaped as the issue says (two subsystems, 6-10 issues of work), and the plain arm's scripted nudge and the Harness arm's
 tier override are what the issue names."""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile
+import importlib.util, json, os, re, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -180,6 +180,38 @@ def test_writing_is_idempotent_and_check_finds_a_stale_file():
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         tier = load("t_cx_tier", os.path.join(ROOT, "scripts", "tier.py"))
         assert tier.load(toml)["direct"]["max_criteria"] >= 8, "the rewritten tier.toml still loads"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_readme_and_results_with_crlf_line_endings_check_clean_and_keep_them():   # #1281
+    tmp = tempfile.mkdtemp()
+    try:
+        res = results(os.path.join(tmp, "res"), small={"plain": agg(classes=3), "harness": agg(classes=0)})
+        toml, readme, rmd = os.path.join(tmp, "tier.toml"), os.path.join(tmp, "README.md"), os.path.join(tmp, "RESULTS.md")
+        shutil.copy(os.path.join(ROOT, "scripts", "tier.toml"), toml)
+        for f, head in ((readme, b"# Project\r\n"), (rmd, b"# Benchmark results\r\n")):   # a Windows editor or a core.autocrlf checkout
+            with open(f, "wb") as fh:
+                fh.write(head)
+        argv = [sys.executable, os.path.join(BENCH, "crossover.py"), "--results-dir", res, "--tier", toml, "--readme", readme,
+                "--results-md", rmd]
+        write = argv + ["--write-tier", toml, "--write-readme", readme, "--write-results", rmd]
+        subprocess.run(write, check=True)
+        once = [open(f, "rb").read() for f in (readme, rmd)]
+        for got in once:
+            assert b"\r\n" in got and re.search(rb"(?<!\r)\n", got) is None, "a CRLF file stays CRLF all through: %r" % got
+        subprocess.run(write, check=True)
+        assert [open(f, "rb").read() for f in (readme, rmd)] == once, "a second write changes nothing"
+        chk = subprocess.run(argv + ["--check"], capture_output=True, text=True)
+        assert chk.returncode == 0, (chk.returncode, chk.stdout, chk.stderr)
+        for f, got in zip((readme, rmd), once):   # the same files with LF endings are as correct
+            with open(f, "wb") as fh:
+                fh.write(got.replace(b"\r\n", b"\n"))
+        assert subprocess.run(argv + ["--check"], capture_output=True).returncode == 0
+        for f, got in zip((readme, rmd), once):   # and a stale section is still stale in CRLF
+            with open(f, "wb") as fh:
+                fh.write(got.replace(b"The crossover", b"The cross-over").replace(b"Harness against plain", b"Harness versus plain"))
+        assert subprocess.run(argv + ["--check"], capture_output=True).returncode == 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

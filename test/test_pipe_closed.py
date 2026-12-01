@@ -330,12 +330,12 @@ def _host(d):
             shutil.copytree(os.path.join(ROOT, name), os.path.join(st, name), symlinks=True)
         for name in ("install.sh", "update.sh"):
             shutil.copy(os.path.join(ROOT, name), os.path.join(st, name))
-        with open(os.path.join(st, "VERSION"), "w") as f: f.write(t + "\n" + "0" * 40 + "\n")
-    with open(os.path.join(hh, "releases", ".installed"), "w") as f: f.write("v0.1.0\nv0.2.0\n")
+        with open(os.path.join(st, "VERSION"), "w", newline="\n") as f: f.write(t + "\n" + "0" * 40 + "\n")
+    with open(os.path.join(hh, "releases", ".installed"), "w", newline="\n") as f: f.write("v0.1.0\nv0.2.0\n")
     os.symlink("releases/v0.2.0", os.path.join(hh, "engine"))
     os.makedirs(binlink); os.symlink(os.path.join(hh, "engine", "bin", "harness"), os.path.join(binlink, "harness"))
     os.makedirs(os.path.join(proj, ".harness", "run")); os.makedirs(home)
-    with open(os.path.join(proj, ".harness", "config"), "w") as f:
+    with open(os.path.join(proj, ".harness", "config"), "w", newline="\n") as f:
         f.write(': "${HARNESS_MODE:=issue-only}"\n: "${HARNESS_TOPOLOGY:=single}"\n')
     env = {k: v for k, v in os.environ.items() if k not in ("ENGINE_DIR", "STATE_DIR", "HARNESS_ENGINE_LINK", "TMUX", "TMUX_PANE")}
     env.update(HARNESS_FLEETS_DIR=os.path.join(d, "fleets"))   # pinned first: the host registry is never the real one (test_hermetic)
@@ -351,7 +351,7 @@ def _host(d):
 
 def _into_head0(argv, env, cwd):
     """`harness ... | head -0` (the reader exits at once, the pipe closes); (PIPESTATUS[0], stderr)."""
-    r = subprocess.run(["bash", "-c", '"$@" | head -0; echo "${PIPESTATUS[0]}" >&2', "_"] + argv, stdin=subprocess.DEVNULL,
+    r = subprocess.run([BASH, "-c", '"$@" | head -0; echo "${PIPESTATUS[0]}" >&2', "_"] + argv, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd)
     lines = r.stderr.decode().splitlines()
     return int(lines[-1]), "\n".join(lines[:-1])
@@ -363,7 +363,7 @@ def test_uninstall_force_into_a_closed_pipe_still_removes_everything():
     with tempfile.TemporaryDirectory() as d:
         env, hh, binlink, proj = _host(d)
         harness = os.path.join(hh, "releases", "v0.2.0", "bin", "harness")
-        rc, err = _into_head0(["bash", harness, "uninstall", "--force"], env, proj)
+        rc, err = _into_head0([BASH, harness, "uninstall", "--force"], env, proj)
         assert rc == 0, (rc, err)
         assert not os.path.lexists(os.path.join(hh, "engine")), "engine link left"
         assert not os.path.lexists(os.path.join(binlink, "harness")), "dangling bin/harness left"
@@ -376,13 +376,14 @@ def test_update_rollback_into_a_closed_pipe_flips_and_redeploys():
     with tempfile.TemporaryDirectory() as d:
         env, hh, binlink, proj = _host(d)
         harness = os.path.join(hh, "releases", "v0.2.0", "bin", "harness")
-        ref = subprocess.run(["bash", harness, "update", "--rollback"], capture_output=True, text=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
+        ref = subprocess.run([BASH, harness, "update", "--rollback"], capture_output=True, text=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
         assert ref.returncode == 0 and "rolled back Harness v0.2.0 -> v0.1.0" in ref.stdout + ref.stderr, ref
         os.unlink(os.path.join(hh, "engine")); os.symlink("releases/v0.2.0", os.path.join(hh, "engine"))
-        with open(os.path.join(hh, "releases", ".installed"), "w") as f: f.write("v0.1.0\nv0.2.0\n")
-        rc, err = _into_head0(["bash", harness, "update", "--rollback"], env, proj)
+        with open(os.path.join(hh, "releases", ".installed"), "w", newline="\n") as f: f.write("v0.1.0\nv0.2.0\n")
+        rc, err = _into_head0([BASH, harness, "update", "--rollback"], env, proj)
         assert rc == 0, (rc, err)
-        assert os.readlink(os.path.join(hh, "engine")) == "releases/v0.1.0"
+        tgt = os.readlink(os.path.join(hh, "engine"))   # #1281: native Windows spells a link's target with backslashes (and may make it absolute)
+        assert tgt.replace("\\", "/").rstrip("/").split("/")[-1] == "v0.1.0" and tgt.replace("\\", "/").rstrip("/").split("/")[-2:-1] in (["releases"], []), ("the engine link", tgt)
         assert open(os.path.join(hh, "releases", ".installed")).read().split()[-1] == "v0.1.0", "the rollback was not recorded"
 
 
@@ -391,16 +392,23 @@ def test_read_only_commands_exit_0_into_a_closed_pipe():
     A bare `attach` is a usage error since #1122 (exit 2): into the closed pipe it keeps that status, not 0 and not 141."""
     with tempfile.TemporaryDirectory() as d:
         env, hh, binlink, proj = _host(d)
-        harness = ["bash", os.path.join(hh, "releases", "v0.2.0", "bin", "harness")]
+        harness = [BASH, os.path.join(hh, "releases", "v0.2.0", "bin", "harness")]
         for args in (["doctor"], ["status"], ["status", "--all"], ["stats"], ["version"], ["help"]):
             rc, err = _into_head0(harness + args, env, proj)
-            assert rc == 0 and "Broken pipe" not in err and "write error" not in err, (args, rc, err)
+            want = 0
+            if args == ["doctor"] and os.name == "nt":
+                # #1281: doctor on Windows also checks the host (developer mode, git identity, ...) and exits 1 when it finds a problem;
+                # the closed pipe must not change that status, so it is the same command's status into a pipe that stays open.
+                ref = subprocess.run(harness + args, capture_output=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
+                want = ref.returncode
+                assert want in (0, 1), (want, ref.stdout[-600:], ref.stderr[-300:])
+            assert rc == want and "Broken pipe" not in err and "write error" not in err, (args, rc, want, err)
         rc, err = _into_head0(harness + ["attach"], env, proj)
         assert rc == 2 and "Broken pipe" not in err and "write error" not in err and "usage: harness attach" in err, (["attach"], rc, err)
         # a failing command keeps its own status through the relay: a pipe is not a reason to report success
         bad = harness + ["attach", "no-such-unit"]
         direct = subprocess.run(bad, capture_output=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
-        piped = subprocess.run(["bash", "-c", '"$@" | cat; echo "${PIPESTATUS[0]}" >&2', "_"] + bad, capture_output=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
+        piped = subprocess.run([BASH, "-c", '"$@" | cat; echo "${PIPESTATUS[0]}" >&2', "_"] + bad, capture_output=True, env=env, cwd=proj, stdin=subprocess.DEVNULL)
         assert direct.returncode != 0, direct
         assert piped.stderr.decode().splitlines()[-1] == str(direct.returncode) and piped.stdout == direct.stdout, (piped, direct)
 
@@ -445,10 +453,10 @@ def _wait_pidfile(path, secs=10):
 def _launcher(d, sleep_s):
     """A subcommand script that spawns a long-lived child through detach_launch and exits at once."""
     child = os.path.join(d, "child.sh")
-    with open(child, "w") as f:
+    with open(child, "w", newline="\n") as f:
         f.write('source "%s"\ndetach_launch "%s/child.pid" "%s/child.log" sleep %d\necho done\n' % (_PORTABLE, d, d, sleep_s))
     top = os.path.join(d, "top.sh")
-    with open(top, "w") as f:
+    with open(top, "w", newline="\n") as f:
         f.write(_pipe_safe_exec_src() + '\npipe_safe_exec bash "$@"\n')
     return top, child
 
@@ -464,7 +472,7 @@ def test_a_detached_child_does_not_hold_a_pipe_safe_exec_reader_open():
         try:
             t0 = time.time()
             try:
-                r = subprocess.run(["bash", top, child], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=12)
+                r = subprocess.run([BASH, top, child], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=12)
             except subprocess.TimeoutExpired:
                 raise AssertionError("the reader never got EOF while the detached child ran")
             took = time.time() - t0
@@ -475,7 +483,7 @@ def test_a_detached_child_does_not_hold_a_pipe_safe_exec_reader_open():
             # command substitution: bash waits for EOF on the substitution's pipe too
             t0 = time.time()
             try:
-                r = subprocess.run(["bash", "-c", 'out=$(bash "$@"); echo "got:$out"', "_", top, child],
+                r = subprocess.run([BASH, "-c", 'out=$(bash "$@"); echo "got:$out"', "_", top, child],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=12)
             except subprocess.TimeoutExpired:
                 raise AssertionError("out=$(...) never returned while the detached child ran")
@@ -492,12 +500,12 @@ def test_pipe_safe_exec_leaves_the_subcommand_only_the_relay_on_fd_1():
         print("  skip: no /proc"); return
     with tempfile.TemporaryDirectory() as d:
         top = os.path.join(d, "top.sh")
-        with open(top, "w") as f:
+        with open(top, "w", newline="\n") as f:
             f.write(_pipe_safe_exec_src() + '\npipe_safe_exec bash "$@"\n')
         probe = os.path.join(d, "probe.sh")
-        with open(probe, "w") as f:
+        with open(probe, "w", newline="\n") as f:
             f.write('for f in /proc/$$/fd/*; do n=${f##*/}; [ -e "$f" ] && echo "$n $(readlink "$f")"; done\n')
-        r = subprocess.run(["bash", top, probe], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=15)
+        r = subprocess.run([BASH, top, probe], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=15)
         fds = dict(l.split(" ", 1) for l in r.stdout.decode().splitlines())
         pipes = {n: t for n, t in fds.items() if t.startswith("pipe:")}
         assert "1" in pipes, fds
@@ -515,7 +523,7 @@ def test_detach_launch_child_has_devnull_stdin_the_log_and_no_other_fds():
                   'detach_launch "%s/w.pid" "%s" sleep 30\n' % (_PORTABLE, d, d, d, d, log))
         pid = None
         try:
-            r = subprocess.run(["bash", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            r = subprocess.run([BASH, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, timeout=15)
             assert r.returncode == 0, r
             pid = _wait_pidfile(os.path.join(d, "w.pid"))
@@ -535,6 +543,14 @@ def test_detach_launch_child_has_devnull_stdin_the_log_and_no_other_fds():
             assert fds[1] == fds[2] == os.path.realpath(log), fds
         finally:
             _kill(pid)
+
+
+def test_no_subprocess_here_starts_a_bare_bash():   # #1281
+    """A bare "bash" is C:\\Windows\\System32\\bash.exe (WSL) on native Windows, not Git Bash: it prints nothing to the captured
+    stderr and the closed-pipe tests crash on lines[-1]. Every program name the file starts is BASH (portable.bash_exe)."""
+    src = open(os.path.join(HERE, "test_pipe_closed.py"), encoding="utf-8").read()
+    bare = [src.count("\n", 0, m.start()) + 1 for m in re.finditer(r"\[\s*[\"']bash[\"']\s*,", src)]
+    assert bare == [], "bare \"bash\" program at lines %s: use BASH" % bare
 
 
 if __name__ == "__main__":

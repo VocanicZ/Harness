@@ -428,16 +428,20 @@ def text(doc):
 def write_section(path, body):
     """Put `body` between the when-to-use markers of the file at `path` (appended when it has none)."""
     with open(path, encoding="utf-8", newline="") as fh:
-        text = fh.read()
+        raw = fh.read()
+    # #1281: the file keeps its own line endings (a Windows editor or core.autocrlf checkout makes it CRLF); work on LF, write back as found
+    crlf = raw.count("\r\n") * 2 >= raw.count("\n") > 0
+    text = raw.replace("\r\n", "\n")
     section = "%s\n%s\n%s" % (START, body.rstrip("\n"), END)
     if START in text and END in text:
         new = re.sub(re.escape(START) + r".*?" + re.escape(END), lambda m: section, text, count=1, flags=re.S)
     else:
         new = text.rstrip("\n") + "\n\n" + section + "\n"
-    if new != text:
+    out = new.replace("\n", "\r\n") if crlf else new
+    if out != raw:
         with open(path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(new)
-    return new != text
+            fh.write(out)
+    return out != raw
 
 
 def write_readme(path, doc):
@@ -498,7 +502,7 @@ def check(doc, readme, tier_path, results_md=None):
             continue
         try:
             with open(path, encoding="utf-8", newline="") as fh:
-                have = fh.read()
+                have = fh.read().replace("\r\n", "\n")   # #1281: a CRLF file holds the same section
         except OSError:
             have = ""
         if "%s\n%s\n%s" % (START, body.rstrip("\n"), END) not in have:

@@ -89,13 +89,17 @@ def case_hash(cases):
     return hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest()
 
 
-def run_case(cmd, env, case):
+REFERENCE_TIMEOUT = 120      # one command of the reference (#1281): its own limit, generous, never the arm's
+RUN_TIMEOUT = 30
+
+
+def run_case(cmd, env, case, timeout=None):
     with tempfile.TemporaryDirectory(prefix="tabulafuzz-") as work:
         for name, hx in case["files"].items():
             with open(os.path.join(work, name), "wb") as fh:
                 fh.write(bytes.fromhex(hx))
         try:
-            p = subprocess.run(cmd + case["argv"], cwd=work, env=env, capture_output=True, timeout=30)
+            p = subprocess.run(cmd + case["argv"], cwd=work, env=env, capture_output=True, timeout=RUN_TIMEOUT if timeout is None else timeout)
             out, rc, err = p.stdout.decode("utf-8", "replace"), p.returncode, bool(p.stderr.strip())
         except subprocess.TimeoutExpired:
             out, rc, err = "", "timeout", False
@@ -128,7 +132,10 @@ def run(cmd, env=None, cases=CASES, cap_s=CAP_S, reference=None):
         if time.monotonic() > deadline:
             break
         ran += 1
-        why = differ(run_case(ref_cmd, ref_env, case), run_case(cmd, env, case))
+        ref = run_case(ref_cmd, ref_env, case, REFERENCE_TIMEOUT)
+        if ref["exit"] == "timeout":   # #1281: the oracle's timeout is no answer, and must not match an arm's
+            raise SystemExit("fuzz.py: the reference itself timed out on case %s: the oracle failed, not the arm" % case["id"])
+        why = differ(ref, run_case(cmd, env, case))
         if why:
             found.append({"case": case["id"], "command": "tabula " + " ".join(case["argv"]), "why": why})
     return {"fuzz_cases": ran, "fuzz_divergences": len(found), "fuzz_examples": found[:10], "fuzz_seed": SEED,

@@ -96,6 +96,19 @@ def session_prefix(repo):
     return "bn" + hashlib.sha1(repo.encode()).hexdigest()[:5]
 
 
+def _pid_alive(pid):
+    """Whether a pidfile's pid is a live process, the engine's way (#1281). `os.kill(pid, 0)` is no probe on native
+    Windows: signal 0 is CTRL_C_EVENT there, so it either raises for every pid (no shared console, as under sshd) or
+    "succeeds" for any. The real engine writes an MSYS pid (bash `$!`), which portable.pid_alive maps through
+    /proc/<pid>/winpid. A native Windows pid (what a Python fake engine's Popen.pid is) is accepted too, through
+    portable.win_process_alive. Collision risk, Windows only: an MSYS pid MSYS no longer knows is read as a native pid,
+    so a dead lane whose number is now a live Windows process reads as up for as long as that process lives."""
+    portable = armlib._portable()
+    if portable.pid_alive(pid):
+        return True
+    return portable.is_windows() and pid > 0 and portable.win_process_alive(pid)
+
+
 class Fleet:
     """Where the run fleet lives and how it is driven: everything the arm starts or stops is named here."""
 
@@ -128,7 +141,8 @@ class Fleet:
                    HARNESS_SESS_PREFIX=self.prefix, HARNESS_USE_POLLER="0")
         bindir = os.path.dirname(armlib.split_cmd(self.harness)[0])
         if bindir and os.path.basename(armlib.split_cmd(self.harness)[0]) == "harness":
-            env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+            # split_cmd spells the path with "/" on Windows; PATH names the same directory the way the engine path does (#1281)
+            env["PATH"] = os.path.normpath(bindir) + os.pathsep + env.get("PATH", "")
         return env
 
     def cmd(self, *args, timeout=300):
@@ -148,10 +162,10 @@ class Fleet:
                 continue
             try:
                 pid = int(open(os.path.join(rundir, f)).read().split()[0])
-                os.kill(pid, 0)
-                out.append(pid)
             except (OSError, ValueError, IndexError):
-                pass
+                continue
+            if _pid_alive(pid):
+                out.append(pid)
         return out
 
     def stop(self):

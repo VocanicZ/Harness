@@ -67,22 +67,49 @@ def _stats():
 # runner stops an arm's processes with SIGTERM at a cap. So `hx run` runs under this few-line forwarder, which
 # turns the runner's SIGTERM into Hx's own SIGINT (a second SIGINT 7 s later is Hx's force quit, inside the
 # runner's 10 s grace) and forwards a SIGINT as it is.
+# #1281: a stop FILE (argv[1]) is a third way in, the only one a native Windows arm without a console can use: console
+# control events (CTRL_BREAK) reach only processes on the sender's console, and under sshd there is none, and Windows
+# has no SIGTERM handler to run (Popen.terminate() is TerminateProcess). So on Windows the forwarder is started with a
+# console of its own (hidden), the arm creates the stop file, and the forwarder raises CTRL_BREAK_EVENT for `hx run`
+# on that console. The forwarder also puts itself and `hx run` in a job object that kills what is left when the
+# forwarder ends (a cap's last resort, TerminateProcess), so no `hx run` child is orphaned holding the run's files.
 FORWARDER = (
-    "import signal, subprocess, sys, threading, time\n"
+    "import os, signal, subprocess, sys, threading, time\n"
     "W = sys.platform == 'win32'\n"
-    "p = subprocess.Popen(sys.argv[1:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if W else 0)\n"
+    "if W:\n"
+    "    import ctypes\n"
+    "    from ctypes import wintypes as wt\n"
+    "    k = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+    "    class IO(ctypes.Structure): _fields_ = [(n, ctypes.c_uint64) for n in 'abcdef']\n"
+    "    class BASIC(ctypes.Structure): _fields_ = [('a', ctypes.c_int64), ('b', ctypes.c_int64), ('LimitFlags', wt.DWORD), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t), ('e', wt.DWORD), ('f', ctypes.c_size_t), ('g', wt.DWORD), ('h', wt.DWORD)]\n"
+    "    class EXT(ctypes.Structure): _fields_ = [('Basic', BASIC), ('Io', IO), ('a', ctypes.c_size_t), ('b', ctypes.c_size_t), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t)]\n"
+    "    k.CreateJobObjectW.restype = wt.HANDLE\n"
+    "    k.GetCurrentProcess.restype = wt.HANDLE\n"
+    "    k.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]\n"
+    "    k.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]\n"
+    "    job = k.CreateJobObjectW(None, None)\n"
+    "    ext = EXT(); ext.Basic.LimitFlags = 0x2000\n"
+    "    if job and k.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)):\n"
+    "        k.AssignProcessToJobObject(job, k.GetCurrentProcess())\n"
+    "stopfile = sys.argv[1]\n"
+    "p = subprocess.Popen(sys.argv[2:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if W else 0)\n"
     "STOP = signal.CTRL_BREAK_EVENT if W else signal.SIGINT\n"
     "def fwd(*_): p.send_signal(STOP)\n"
     "def term(*_):\n"
     "    fwd(); threading.Timer(7.0, fwd).start()\n"
     "signal.signal(signal.SIGINT, fwd); signal.signal(signal.SIGTERM, term)\n"
     "if W: signal.signal(signal.SIGBREAK, fwd)\n"
-    "while p.poll() is None: time.sleep(0.05)\n"
+    "stopped = False\n"
+    "while p.poll() is None:\n"
+    "    if not stopped and os.path.exists(stopfile):\n"
+    "        stopped = True; term()\n"
+    "    time.sleep(0.05)\n"
     "sys.exit(p.returncode)\n")
-# #1108: native Windows has no SIGINT to send a process: the stop is a CTRL_BREAK_EVENT to the forwarder's own process group
-# (start_run starts it with CREATE_NEW_PROCESS_GROUP) and the forwarder passes it on to `hx run`, which sits in a group of its own.
-STOP_SIGNAL = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
-SPAWN_FLAGS = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+# POSIX: the stop is SIGINT to the forwarder, which passes it on. Native Windows (#1281): the stop file, see FORWARDER.
+STOP_SIGNAL = signal.SIGINT
+SPAWN_FLAGS = ({"creationflags": subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP,
+                "startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)}
+               if os.name == "nt" else {})
 
 
 def child_env(base=None):
@@ -127,6 +154,7 @@ class Hx:
         self.bin = os.path.join(src, "bin", "hx.mjs")
         self.state = os.path.join(os.path.abspath(ctx.clone), ".hx")
         self.env = child_env()
+        self.runs = 0
 
     def argv(self, *args):
         return _split(self.node) + NODE_FLAGS + [self.bin] + list(args)
@@ -141,8 +169,15 @@ class Hx:
         """`hx run --watch`, spawned through ctx so a cap terminates it."""
         argv = self.argv("run", "--watch")
         self.ctx.log("$ " + shlex.join(argv))
-        return self.ctx.spawn([sys.executable, "-c", FORWARDER] + _resolve(argv), cwd=self.ctx.clone, env=self.env, stdin=subprocess.DEVNULL,
-                              stdout=out, stderr=subprocess.STDOUT, **SPAWN_FLAGS)
+        self.runs += 1
+        stopfile = os.path.join(os.path.dirname(os.path.abspath(self.ctx.clone)), "hx-run-%d.stop" % self.runs)
+        if os.path.exists(stopfile):
+            os.remove(stopfile)
+        proc = self.ctx.spawn([sys.executable, "-c", FORWARDER, stopfile] + _resolve(argv), cwd=self.ctx.clone, env=self.env,
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **SPAWN_FLAGS)
+        if os.name == "nt":   # #1281: no console is shared with the forwarder, so the graceful stop is the file it watches
+            proc.graceful_stop = lambda: open(stopfile, "w").close()
+        return proc
 
     def usage_sessions(self):
         """Session ids of every turn Hx recorded in its usage log."""
@@ -194,7 +229,8 @@ def stop_run(ctx, proc):
     if proc is None or proc.poll() is not None:
         return
     try:
-        proc.send_signal(STOP_SIGNAL)
+        stop = getattr(proc, "graceful_stop", None)   # native Windows: the forwarder's stop file (#1281)
+        stop() if stop else proc.send_signal(STOP_SIGNAL)
         proc.wait(timeout=STOP_GRACE_S)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         ctx.log("hx run did not exit on SIGINT: terminating it")

@@ -74,6 +74,7 @@ elif cmd == "_worker":
     n = int(argv[2])
     time.sleep(0.3)
     if os.environ.get("FAKE_DIE_ONCE") and n == 1:
+        if os.name == "nt": time.sleep(4)   # #1281: the arm has to see the fleet up once, and a native Windows front-door turn takes longer than 0.3 s to end
         sys.exit(0)
     home = os.environ["HARNESS_HOME"]; cfg = os.environ["CLAUDE_CONFIG_DIR"]
     sid = "lane-%d" % n
@@ -203,6 +204,18 @@ class Arm:
 
     def result(self, arm="harness"):
         return self.e.result(arm)
+
+    def why(self, arm="harness"):
+        """What the arm recorded when it failed (the error and the tail of its log), for an assertion message (#1281)."""
+        try:
+            res = os.path.join(self.e.results, "t1")
+            out = [json.load(open(os.path.join(res, arm + ".json"), encoding="utf-8")).get("error")]
+            for f in sorted(os.listdir(res)):
+                if f.startswith(arm) and f.endswith(".log"):
+                    out.append(open(os.path.join(res, f), encoding="utf-8", errors="replace").read()[-1500:])
+            return out
+        except Exception as e:
+            return "no record: %r" % (e,)
 
     def decoy_alive(self):
         return self.decoy.poll() is None
@@ -565,7 +578,7 @@ def test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped(a):
 @with_arm(["start|ok"], extra_env=dict(HOST, FAKE_DIE_ONCE="1"))
 def test_a_fleet_that_died_is_restarted_with_recover(a):
     p = a.run("harness")
-    assert p.returncode == 0, (p.stdout, p.stderr)
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
     r = a.result()
     assert r["status"] == "ok" and r["counts"]["fleet_restarts"] == 1, r
     starts = calls_of(a, "start")
@@ -588,7 +601,8 @@ def test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_
 
 @with_arm(["start|ok"], extra_env=dict(FAKE_DIE_ONCE="1"))
 def test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none(a):
-    assert a.run("harness").returncode == 0
+    p = a.run("harness")
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
     r = a.result()
     logs = os.path.join(a.e.results, "t1", "harness.logs")
     assert harness_arm.front_restarts(logs) == 0, "one `harness start` is the launch, not a restart"
@@ -622,7 +636,49 @@ def test_session_prefix_is_per_run_and_the_env_scrub_units():
                  "HARNESS_USAGE_CMD": "u", "HARNESS_MODEL_MANAGER": "m", "OTHER": "1"})
     assert env["HARNESS_POOL"] == "2" and env["HARNESS_USAGE_CMD"] == "u" and env["OTHER"] == "1"
     assert "STATE_DIR" not in env and "ANTHROPIC_API_KEY" not in env and "HARNESS_MODEL_MANAGER" not in env
-    assert env["PATH"].startswith("/e/bin" + os.pathsep)
+    assert env["PATH"].startswith(os.path.normpath("/e/bin") + os.pathsep)   # #1281: native spelling (backslashes on Windows)
+
+
+def test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows():   # #1281
+    """On native Windows os.kill(pid, 0) is GenerateConsoleCtrlEvent: with no shared console (sshd) it raises for every pid, so
+    a live fleet read as dead and the front door was nudged and the fleet restarted for nothing. The probe is the engine's own
+    (portable.pid_alive: an MSYS pid through /proc/<pid>/winpid), and a native pid (the fake engine's Popen.pid) counts too."""
+    import shutil, tempfile
+    fake = types.SimpleNamespace(is_windows=lambda: True, winpid_of=lambda pid: {4242: 7000}.get(pid),
+                                 win_process_alive=lambda w, k=None: w in (7000, 5555))
+    fake.pid_alive = lambda pid, k=None: (lambda w: w is not None and fake.win_process_alive(w))(fake.winpid_of(pid))
+    d = tempfile.mkdtemp()
+    ctx = types.SimpleNamespace(repo="o/bench-x-harness", clone=os.path.join(d, "clone"), log=lambda m: None)
+    f = harness_arm.Fleet(ctx, 1, "/e/bin/harness")
+    os.makedirs(os.path.join(f.state, "run"))
+    for name, pid in (("a", 4242), ("b", 5555), ("c", 9999)):   # MSYS pid, native pid, a pid nothing runs under
+        with open(os.path.join(f.state, "run", name + ".pid"), "w") as fh:
+            fh.write(str(pid))
+    def no_console(pid, sig):
+        raise OSError("GenerateConsoleCtrlEvent: no console")
+    saved = armlib._portable, os.kill
+    armlib._portable, os.kill = (lambda: fake), no_console
+    try:
+        assert f.live_pids() == [4242, 5555], f.live_pids()
+    finally:
+        armlib._portable, os.kill = saved
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling():   # #1281
+    import ntpath, shlex
+    class WinOs:   # the module's `os` with ntpath behind os.path and ";" as the separator, as on native Windows
+        path, pathsep = ntpath, ";"
+        def __getattr__(self, k): return getattr(os, k)
+    saved_os, saved_split = harness_arm.os, armlib.split_cmd
+    harness_arm.os = WinOs()
+    armlib.split_cmd = lambda cmd: shlex.split(cmd.replace("\\", "/"))   # what split_cmd does on Windows
+    try:
+        ctx = types.SimpleNamespace(repo="o/bench-x-harness", clone="/tmp/w/clone", log=lambda m: None)
+        env = harness_arm.Fleet(ctx, 1, "C:\\hx\\fake\\bin\\harness").env({"PATH": "C:\\Windows"})
+    finally:
+        harness_arm.os, armlib.split_cmd = saved_os, saved_split
+    assert env["PATH"].split(";")[0] == "C:\\hx\\fake\\bin", env["PATH"]
 
 
 def test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise():
@@ -657,6 +713,7 @@ def _board_put_is_atomic(script, label):
             try:
                 with open(p) as f: s = f.read()
                 json.loads(s)
+            except PermissionError: continue   # native Windows denies the open while the writer's rename is in flight: the reader tries again (#1281)
             except ValueError as e: bad.append(repr(s)); return
     ts = [threading.Thread(target=reader) for _ in range(3)]
     for t in ts: t.start()

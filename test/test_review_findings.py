@@ -226,6 +226,23 @@ def test_cli_file_makes_exactly_one_gh_issue_create():
         check(r.returncode == 3 and "could not create the issue: gh: no auth" in r.stderr, "a failing gh: exit 3 naming gh's message")
 
 
+def test_create_resolves_gh_through_portable_resolve_argv():   # #1281
+    """A bare "gh" on native Windows skips the script on PATH (CreateProcess appends only .exe) and runs the real gh.exe: gh goes through
+    portable.resolve_argv, as every other engine call site does (#686)."""
+    seen = []
+    def resolve(argv):
+        seen.append(list(argv))
+        return [sys.executable, "-c", "print('https://github.com/acme/widget/issues/9')"]
+    saved = rf.portable.resolve_argv
+    rf.portable.resolve_argv = resolve
+    try:
+        url = rf.create({"issue": "body", "title": "t"}, "acme/widget", "ready-for-agent")
+    finally:
+        rf.portable.resolve_argv = saved
+    check(url == "https://github.com/acme/widget/issues/9", "the URL the resolved gh printed comes back")
+    check(len(seen) == 1 and seen[0][:5] == ["gh", "issue", "create", "-R", "acme/widget"], "gh issue create went through resolve_argv")
+
+
 def run_bytes(args, data, env=None):
     e = dict(os.environ, **(env or {}))
     return subprocess.run([sys.executable, PY] + args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
