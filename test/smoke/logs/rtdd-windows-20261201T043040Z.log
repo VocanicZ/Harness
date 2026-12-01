@@ -1,0 +1,1104 @@
+[04:39:03] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 287s old, held 289s; queue position 3 of 4; waiting 300s
+[04:44:18] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 1s old, held 604s; queue position 3 of 4; waiting 300s
+[04:49:39] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 20s old, held 923s; queue position 3 of 4; waiting 300s
+[04:54:53] lock: free, but #1283 is first in the queue; queue position 3 of 5; waiting 300s
+[05:00:08] lock: held by #1283 (hzhn-harness-i1283), heartbeat 241s old, held 244s; queue position 2 of 4; waiting 300s
+[05:05:24] lock: held by #1283 (hzhn-harness-i1283), heartbeat 255s old, held 559s; queue position 2 of 4; waiting 300s
+[05:10:36] lock: free, but #1277 is first in the queue; queue position 2 of 5; waiting 300s
+[05:15:52] lock: held by #1277 (hzhn-bug-VocanicZ_Harness-1277-fix), heartbeat 246s old, held 249s; queue position 1 of 4; waiting 300s
+[05:21:07] lock: held by #1277 (hzhn-bug-VocanicZ_Harness-1277-fix), heartbeat 261s old, held 564s; queue position 1 of 4; waiting 300s
+[05:26:17] lock: hx-lock taken by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix)
+[05:26:26] guard: before recorded
+[05:26:50] credentials: before scan recorded
+[05:26:50] exec: export HX_BRANCH=issue/1280 HX_STRICT=1 HX_VERBOSE=1 HARNESS_TEST_TIMEOUT=600
+export HX_TESTS="test_lane_git.sh test_headless_concurrent_send.sh test_env_leak_headless.sh test_wait_park.sh test_waitlib.py test_usage_stale.sh test_pool_lanes.sh test_quota_park.sh test_status_orphaned.sh test_doctor.sh test_safe_directory.sh test_cli_copilot.sh test_portable.py"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[05:26:52] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1280/home | USERPROFILE=C:\hx-1280\home | TMPDIR=C:/hx-1280/tmp
+[05:26:52] == clone issue/1280
+[05:27:16] src at daabc9e
+[05:27:16] == venv
+[05:27:41] jq = /c/hx-1280/jqbin/jq: jq-1.8.1
+[05:27:42] python3 = /c/hx-1280/venv/Scripts/python3: Python 3.13.5
+[05:27:42] ######## test/run.sh (per-test cap 600s)
+[06:09:16] run.sh finished rc=1 after 2494s
+  [test_wait_park.sh]   FAIL: …the second waits for its slot: its park stands — expected success from: test -s /c/hx-1280/tmp/tmp.xNffshiPHn/test_wait_park.sh/tmp/tmp.JyxCDizuIu/wpk-main-i34.wait
+  [test_wait_park.sh]   FAIL: …the second lane has had no model call — want [1] got [2]
+  [test_wait_park.sh]   FAIL: scripts/goal_loop.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+  [test_wait_park.sh]   FAIL: plugins/codex/harness-ralph/hooks/stop-hook.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+  [test_wait_park.sh]   FAIL: plugins/claude/harness-ralph/hooks/stop-hook.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+  [test_waitlib.py]   FAIL: one of eight concurrent fires wins, the others find no spec
+  [test_waitlib.py] Traceback (most recent call last):
+  [test_cli_copilot.sh] TIMEOUT: test_cli_copilot.sh ran past HARNESS_TEST_TIMEOUT=600s
+######## full run.sh output
+| == test_lane_git.sh ==
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+| == the commit gets the trailer ==
+|   ok: wrapper exists and is executable
+|   ok: git commit -m: the message ends with the Harness trailer
+|   ok: …the subject is untouched
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -C <dir> commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -c k=v commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: -c, -C and a flag option before commit: trailer
+|   ok: git commit --allow-empty: trailer
+| == no duplicate ==
+|   ok: repeated --amend: the trailer once
+|   ok: a message that already ends with the trailer: once
+| == beside the Claude trailer ==
+|   ok: both trailers on the commit
+|   ok: amend over both trailers: Harness once
+|   ok: …Claude once
+| == opt-out and override ==
+|   ok: HARNESS_COAUTHOR= (empty): no trailer
+|   ok: …the message is exactly what was given
+|   ok: HARNESS_COAUTHOR=<trailer>: that trailer
+| == everything else passes through byte for byte ==
+|   ok: git status -s
+|   ok: git log --oneline
+|   ok: git diff
+|   ok: git rev-parse HEAD
+|   ok: git -C /c/hx-1280/tmp/tmp.xNffshiPHn/test_lane_git.sh/tmp/tmp.Zky6ow1TcP/r status --porcelain
+|   ok: git --version
+|   ok: git commit-tree: no trailer added
+|   ok: git commit --dry-run: no commit made
+| == a missing real git ==
+|   ok: no real git on PATH: 127
+| == two lane-bin copies on PATH do not loop (#1179) ==
+|   ok: two copies: git --version finishes
+|   ok: …and prints the version
+|  M a
+|   ok: two copies: git status finishes
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: two copies: git commit finishes
+|   ok: …and the commit carries the Harness trailer once
+|   ok: a symlink to the lane-bin dir ahead of the real git: no loop
+|   ok: …the symlink first, the dir second: no loop
+|   ok: only lane-bin dirs on PATH: git: command not found, 127
+|   ok: a lane-bin dir and its symlink only: 127
+| == the lane environment ==
+|   ok: with .gitmodules: lane-bin first on the lane PATH
+|   ok: with .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: without .gitmodules: lane-bin first on the lane PATH
+|   ok: without .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: an empty HARNESS_COAUTHOR reaches the lane as empty
+|   ok: .harness/config HARNESS_COAUTHOR= turns it off
+|   ok: unset: the default trailer
+| == a wrapper in front of lane-bin does not loop (#1177) ==
+|   ok: real_git is an executable git
+|   ok: real_git is not a scripts/lane-bin/git, lane-bin first on PATH
+|   ok: real_git: its dir is no scripts/lane-bin
+|   ok: wrapper -> real_git -> git --version finishes (not 124)
+|   ok: …and prints the version
+|   ok: (control) command -v git behind a wrapper loops: timeout 124
+| == gh in a repo without .gitmodules is unchanged ==
+|   ok: gh pr merge reaches the real gh, no guard run
+| ── 47/47 passed
+| == test_headless_concurrent_send.sh ==
+|   ok: the stand-in lane is live
+| == two cli_send senders at once ==
+|   ok: cli_send x2: every line is one inbox message
+|   ok: cli_send x2: none twice
+|   ok: cli_send x2: none merged into another or cut
+| == a type+Enter sender against a cli_send sender ==
+|   ok: the cli_send lines all arrive, whole
+|   ok: …each once
+|   ok: …and no line is merged into another
+|   ok: nothing is left typed or claimed
+| == two type+Enter senders: Enter claims the buffer atomically ==
+|   ok: the stand-in lane is still live before this section (#1280)
+|   ok: no typed text is lost to a cat-then-rm race
+|   ok: nothing is left typed or claimed
+| ── 11/11 passed
+| == test_env_leak_headless.sh ==
+| == fleet A's lane carries A's env and its own -e pairs ==
+|   ok: launch_agent starts fleet A's lane
+|   ok: the lane is live
+|   ok: its turn runs
+|   ok: the turn recorded its environment
+|   ok: the turn has its own HARNESS_SESSION (-e)
+|   ok: …its HARNESS_PREFIX (-e)
+|   ok: …its HARNESS_REPO (-e)
+|   ok: …its RTDD_EVENT_LOG (-e)
+|   ok: …and the STATE_DIR of the client that started it
+|   ok: the runner's environ has HARNESS_SESSION
+|   ok: …its RTDD_EVENT_LOG
+|   ok: …its STATE_DIR
+| == a lane launched later from fleet B's env, while A's runner is still up, sees none of A's ==
+|   ok: launch_agent starts fleet B's lane
+|   ok: fixture: fleet A's lane is still live
+|   ok: fleet B's lane is live
+|   ok: its turn runs
+|   ok: the turn recorded its environment
+|   ok: the two lanes have different sessions
+|   ok: the turn's environment holds no value of fleet A's
+|   ok: …and no STATE_DIR at all
+|   ok: …and no HARNESS_CHECKOUT at all
+|   ok: …and no HARNESS_GUARD_BASE at all
+|   ok: …and no HARNESS_SNAPSHOT_FILE at all
+|   ok: …its own HARNESS_SESSION is there
+|   ok: …its own HARNESS_PREFIX
+|   ok: …its own HARNESS_REPO, not A's
+|   ok: …its own RTDD_EVENT_LOG, not A's
+|   ok: the runner's environ holds no value of fleet A's
+|   ok: …no STATE_DIR
+|   ok: …no HARNESS_CHECKOUT
+|   ok: …its own HARNESS_SESSION
+|   ok: …its own HARNESS_REPO
+| == fleet A's lane is untouched by B's launch ==
+|   ok: A's recorded turn environment is unchanged
+|   ok: A's runner environ is unchanged
+|   ok: …and B's still holds nothing of A's
+| == a third lane, from a client with no fleet vars at all, sees none of A's or B's ==
+|   ok: launch_agent starts the third lane
+|   ok: its turn runs
+|   ok: the turn recorded its environment
+|   ok: its environment holds no value of fleet A's
+|   ok: …and no HARNESS_REPO (no repo was set for it)
+|   ok: …and no STATE_DIR
+|   ok: …and nothing of fleet B's
+| == #1144: the worker's Claude Code session variables reach neither the runner nor its CLI turn ==
+|   ok: launch_agent starts the lane from a shell holding them
+|   ok: its turn runs
+|   ok: the turn recorded its environment
+|   ok: the turn's environment holds none of them
+|   ok: …and keeps CLAUDE_CONFIG_DIR
+|   ok: the runner's environ holds none of them
+|   ok: …and keeps CLAUDE_CONFIG_DIR
+| == launching a lane leaves the caller's scope alone (#558) ==
+|   ok: the launch under a temporary value succeeds
+|   ok: a temporary HARNESS_SCOPE_PROBE=temp does not outlive the call
+|   ok: …and a child process sees the earlier value
+|   ok: a caller's local STATE_DIR does not change the global one
+| ── 53/53 passed
+| == test_wait_park.sh ==
+| == 1. a lane that starts a 30-minute job makes exactly one model call between starting it and getting the result ==
+|   ok: turn 1 (the one that starts the job) ends
+|   ok: the lane's environment names its wait file
+|   ok: …leaving a wait spec for the job
+|   ok: …with a 30-minute deadline
+|   ok: one model call so far: the one that started the job
+|   ok: 12 engine ticks while the job runs: still no model call (no goal-loop re-prompt, no nudge)
+|   ok: the spec still stands
+|   ok: the job exits
+|   ok: the next tick resumes the lane: its second turn
+|   ok: exactly one model call between starting the job and getting the result
+|   ok: …its message is the result: condition, rc, log tail
+|   ok: …the spec is spent
+|   ok: the lane answered with its promise: no further turn, the resume was once
+|   ok: the engine logged the wake
+| == 2a. the deadline resumes a lane whose job never ends ==
+|   ok: the lane's first turn ends
+|   ok: before the deadline: not resumed
+|   ok: past the deadline: resumed
+|   ok: …naming the deadline
+|   ok: …once
+| == 2b. a lane that is still working is never resumed mid-turn ==
+|   ok: the turn is running
+|   ok: its condition holds, but the busy lane gets nothing
+|   ok: …and the spec waits
+|   ok: the turn ends
+|   ok: now it is idle: resumed once
+|   ok: …naming the file
+| == 2c. a spec whose lane is gone is void; a new launch starts with none ==
+|   ok: wait_sweep drops the dead lane's wait
+|   ok: …but not a redispatch park (winsma_wake_tick's: its session ended on purpose)
+| == 2d. a wait spec that is not the lane's own (a test wrote it into the lane's file, #1084) is dropped and the lane resumed ==
+|   ok: the lane's first turn ends
+|   ok: a winsma park of the lane's own issue and repo is kept (winsma_wake_tick's)
+|   ok: …and the lane is not resumed
+|   ok: a review park (the spec's issue is the lane's PRD) is kept
+|   ok: …and the lane is not resumed
+|   ok: a job spec (no issue field) is untouched
+|   ok: …and the lane is not resumed
+|   ok: with no .stats file to judge by, a foreign-looking spec is kept
+|   ok: …and the lane is not resumed
+|   ok: a spec naming another issue and repo (#900 acme/widget) is removed even with resume=redispatch
+|   ok: …and the lane is resumed
+|   ok: …told its wait spec was replaced by a foreign one, and to re-arm its wait
+|   ok: …the log names the session and the foreign issue and repo
+|   ok: …one line
+|   ok: …and once
+|   ok: the right issue in another repo is foreign too
+|   ok: …and the lane is resumed
+| == 3. a lane on a non-Claude adapter (codex) that hits the usage limit is parked and resumed once after the hold clears ==
+|   ok: the codex lane's first turn hits the usage limit
+|   ok: …it is a codex lane
+|   ok: the screen reads as parked at the limit
+|   ok: the watchdog parked it (one log line)
+|   ok: …once, not every poll
+|   ok: 6 polls at the limit: no nudge turn, no model call
+|   ok: the spec is a limit wait on the codex account
+|   ok: …not before the reset time the codex message named (an hour out)
+|   ok: reset time passed but the usage hold stands: still parked
+|   ok: a hold on ANOTHER account does not keep it parked: resumed
+|   ok: the hold cleared: resumed with one model call
+|   ok: …the message says the limit cleared
+|   ok: …and it is resumed once: later ticks send nothing
+| == 3b. a hold with no reading for the lane's account: any hold keeps it parked ==
+|   ok: an unknown account is held by any hold
+|   ok: …and resumed once none stands
+| == 3c. lanes parked together are resumed staggered, not in the same tick ==
+|   ok: the first lane to tick is resumed: its park is spent
+|   FAIL: …the second waits for its slot: its park stands — expected success from: test -s /c/hx-1280/tmp/tmp.xNffshiPHn/test_wait_park.sh/tmp/tmp.JyxCDizuIu/wpk-main-i34.wait
+|   ok: the first lane's resume is its second turn
+|   FAIL: …the second lane has had no model call — want [1] got [2]
+|   ok: after the stagger window the second is resumed too
+|   ok: …as its second turn
+| == 3d. a lane back at work on its own drops its park ==
+|   ok: parked
+|   ok: the park is dropped when the lane is no longer at the limit
+|   ok: …and nothing more was sent
+| == 4. the goal-loop hooks let a waiting lane stop ==
+|   FAIL: scripts/goal_loop.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+|   ok: scripts/goal_loop.py: with a wait spec standing it lets the turn end (no re-feed)
+|   ok: scripts/goal_loop.py: …and while the resume message is on its way
+|   FAIL: plugins/codex/harness-ralph/hooks/stop-hook.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+|   ok: plugins/codex/harness-ralph/hooks/stop-hook.py: with a wait spec standing it lets the turn end (no re-feed)
+|   ok: plugins/codex/harness-ralph/hooks/stop-hook.py: …and while the resume message is on its way
+|   FAIL: plugins/claude/harness-ralph/hooks/stop-hook.py: with no wait it re-feeds a reply without the promise — expected success from: grep -q "decision": *"block"
+|   ok: plugins/claude/harness-ralph/hooks/stop-hook.py: with a wait spec standing it lets the turn end (no re-feed)
+|   ok: plugins/claude/harness-ralph/hooks/stop-hook.py: …and while the resume message is on its way
+|   ok: goal_loop.py and Codex's copy of it stay byte for byte one file (#307)
+|   ok: opencode's loop plugin yields to a wait too
+|   ok: the supervisor leaves a lane parked on a wait alone
+|   ok: worker_tend runs wait_tend for an impl and an orch lane, and the bug lane tend does too
+|   ok: the chores sweep dead lanes' waits
+|   ok: harness-wait is on every lane's PATH (lane-bin)
+| == 5. background work is not a running turn: it never blocks a due wait (#1228) ==
+|   ok: idle-subagent-running: a held condition resumes the lane within one tick
+|   ok: idle-subagent-running: …the spec is consumed
+|   ok: idle-subagent-running: …delivered exactly once
+|   ok: idle-subagent-running: a passed deadline resumes the lane within one tick
+|   ok: idle-subagent-running: …the spec is consumed
+|   ok: idle-subagent-running: …delivered exactly once
+|   ok: idle-bgshell-running: a held condition resumes the lane within one tick
+|   ok: idle-bgshell-running: …the spec is consumed
+|   ok: idle-bgshell-running: …delivered exactly once
+|   ok: idle-bgshell-running: a passed deadline resumes the lane within one tick
+|   ok: idle-bgshell-running: …the spec is consumed
+|   ok: idle-bgshell-running: …delivered exactly once
+|   ok: busy: a running turn is never resumed
+|   ok: busy: …its spec waits
+|   ok: busy: a due wait held by a running turn is logged once, not once per tick
+|   ok: busy-spinner: a running turn is never resumed
+|   ok: busy-spinner: …its spec waits
+|   ok: busy-spinner: a due wait held by a running turn is logged once, not once per tick
+|   ok: a wait that is not due says nothing while the lane works
+| == 5b. a lane adopted by another worker is woken by its deadline (#1228) ==
+|   ok: the adopting worker's tick resumes it: deadline passed
+| ── 98/103 passed
+| /c/hx-1280/src/test/helpers.sh: line 1: 41445 Killed                     ( cd "$dir" 2> /dev/null || exit 1; exec env "${drop[@]}" "${envs[@]}" HARNESS_LANE_DIR="$lane" nohup "$@" < /dev/null >> "$lane/runner.log" 2>&1 )
+| == test_waitlib.py ==
+| == run: a detached job, its exit code, its log tail ==
+|   ok: run prints that the wait is set and tells the lane to end its turn
+|   ok: the spec is a pid wait on the job, with its log and rc file
+|   ok: …and a deadline 1800 seconds out
+|   ok: while the job runs, check says pending (exit 1)
+|   ok: …and fire takes nothing and prints nothing
+|   ok: …the spec stays
+|   ok: the job exits: check says done (exit 0)
+|   ok: …with the job's exit code and its log tail
+|   ok: fire prints `wait done: <condition>, rc=<n>, log tail: …`
+|   ok: …and takes the spec
+|   ok: a second fire finds nothing: the lane is resumed once
+| == fire is atomic: of many callers exactly one gets the message ==
+|   FAIL: one of eight concurrent fires wins, the others find no spec
+| == set: pid, path, regex ==
+|   ok: --pid: pending while the process lives
+|   ok: --pid: done once it exits
+|   ok: --path: pending without the file
+|   ok: --path: done when the file appears
+|   ok: --regex: a line written BEFORE the spec does not match
+|   ok: …nor a line that does not match
+|   ok: …a matching line appended after it does
+|   ok: …and the message carries the log tail
+|   ok: --regex without --log is refused
+|   ok: a spec without a condition is refused
+| == the deadline ==
+|   ok: before the deadline the job is pending
+|   ok: past it the lane is resumed anyway, naming the deadline, with rc=- and an empty tail
+|   ok: no deadline is longer than 24 hours
+|   ok: a spec without one gets 6 hours
+| == the conditions the engine judges: winsma, limit ==
+|   ok: winsma: check leaves it to the engine (exit 3)
+|   ok: …fire does not take it
+|   ok: …the engine fires it with its own reason
+|   ok: limit: the spec holds the earliest time and the account, no deadline
+|   ok: …and is the engine's to judge
+|   ok: fields prints the named fields on one line
+|   ok: limit: a --deadline-s that ends before --until is refused with a clear message
+|   ok: …and no spec is written
+|   ok: …the 24 h cap counts: a deadline clamped to 24 h still ends before an --until further out
+|   ok: limit: a deadline past --until is accepted
+|   ok: limit: no --deadline-s still parks until the reset
+| == the redispatch park (winsma.sh park, #1034) ==
+|   ok: parked lists the redispatch winsma specs only: issue and deadline
+|   ok: forget drops that issue's park and nothing else
+| == a long wait parks the lane (#1154): the slot is freed, the issue handed back ==
+|   ok: limit --until 20h away: the lane is parked, and told to do nothing more
+|   ok: …the spec is resume=redispatch, with the issue, slug, label and the reset time
+|   ok: …a handoff comment (first line the harness-handoff marker) is posted on the issue
+|   ok: …and agent-working is swapped for waiting-quota in ONE edit
+|   ok: parked lists it: issue, cond, not-before
+|   ok: forget drops a quota park too
+|   ok: a wake 30 minutes away keeps the slot: an inject wait, no label
+|   ok: --resume inject keeps the slot however far the wake is
+|   ok: only an implementation lane parks (a review lane keeps its slot)
+|   ok: outside a lane (no issue in the environment) nothing parks
+|   ok: HARNESS_QUOTA_PARK_MIN_S moves the threshold
+|   ok: a pid wait never parks (it can fire at any time; the job is the lane's own)
+|   ok: a file wait with the default deadline does not park (the default is no promise of a long wait)
+|   ok: a file wait with a 20h --deadline-s parks
+|   ok: …and parked reports its cond as file
+| == the park never runs a bare `bash` (#1280): on Windows that is System32's WSL launcher, and every park was refused ==
+| wait set: x; PARKED (#77, waiting-quota): your session ends now and the engine re-dispatches the issue as a resume once the wait is over. Do nothing more: no promise, no further tool calls.
+|   ok: do_park hands its quota-park.sh command to portable.resolve_argv (the program that really runs is the resolver's, not a bare bash)
+|   ok: …and a park whose command succeeds keeps its spec
+|   ok: waitlib.py runs no subprocess through a bare ["bash", …] argv
+| == a parked file wait must not point where the session reap deletes (#1275) ==
+| Traceback (most recent call last):
+|   File "C:\hx-1280\src\test\test_waitlib.py", line 299, in <module>
+|     claude_scratch = os.path.join(troot, f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in rwt))
+|                                                    ^^^^^^^^^
+| AttributeError: module 'os' has no attribute 'getuid'. Did you mean: 'getpid'?
+| == test_usage_stale.sh ==
+|   ok: stale 70% (threshold 90): no hold
+|   ok: the stale line is logged once over two polls
+|   ok: the stale line names account, window, age and pct
+|   ok: the stale line says what still checkpoints
+|   ok: a usage_stale event is recorded
+|   ok: one usage_stale event per episode
+|   ok: usage_report marks it STALE with its age
+|   ok: a new stale episode is logged again
+|   ok: a fresh reading is not marked STALE
+|   ok: stale 95% with a future reset: the hold opens
+|   ok: …and the live sessions are checkpointed
+|   ok: held at 95%
+|   ok: the drop goes stale at a lower number: the hold is kept
+|   ok: a reading taken after the hold opened but itself stale does not release it
+|   ok: the drop disappears (future reset): the hold is kept
+|   ok: a FRESH reading below the threshold releases it
+|   ok: re-held
+|   ok: the recorded reset passed: released
+|   ok: junk / missing / dir-less registry entries are skipped, never fatal
+|   ok: the sibling's fresh 91% beats our old 70%
+|   ok: the hold opens on the sibling's reading
+|   ok: our fresh 50% beats a sibling's older 60%
+|   ok: a sibling's drop is a reading when we have none
+|   ok: accounts stay apart
+|   ok: no registry: only our own drops (none here)
+|   ok: a sibling whose run_dir is spelled /msys/… is still read (native_path)
+|   ok: the adapter reports the reading's own at
+|   ok: one_readings age is the sibling's (≈120s), not our drop's mtime (30h): got '157'
+|   ok: one_readings still reports the winning reading
+|   ok: one_readings keeps its 6 columns
+| ── 30/30 passed
+| == test_pool_lanes.sh ==
+| === 1. POOL=3, three ready issues: three lanes at once, one per worker ===
+|   ok: W1 claimed + spawned
+|   ok: W2 claimed + spawned
+|   ok: W3 claimed + spawned
+|   ok: three impl lanes launched
+|   ok: one lane per ready issue
+|   ok: each issue owned by a different worker
+|   ok: claim keeps <wid> <pid> <token> and appends the session
+|   ok: ... and the pane pid
+|   ok: three lanes live
+|   ok: lane_claim events carry the repo and the worker
+|   ok: lane_claim events carry the repo
+|   ok: a worker that owns a lane claims nothing more
+| === 1b. a fourth issue waits: POOL caps the fleet, even for a worker with no lane ===
+|   ok: W4 finds POOL lanes live: no claim
+|   ok: still three lanes
+| === 1c. three claimers in the same second: no issue taken twice ===
+|   ok: three lanes from three simultaneous claimers
+|   ok: three distinct sessions
+|   ok: three different owners
+| === 1c2. #684: every write of a lane's claim holds pool.lock — start_lane's rewrite included ===
+|   ok: two lanes launched
+|   ok: each claim written twice (claim, then the pane pid), both under pool.lock
+|   ok: no claim write outside pool.lock
+|   ok: the rewritten claim is whole
+| === 1c3. #763: a claim write whose rename fails never leaves the claim missing ===
+|   ok: the write succeeds after two failed renames
+|   ok: the claim is there, whole
+|   ok: no claim .tmp left behind
+|   ok: even when every rename fails, the claim is copied in
+|   ok: …whole
+|   ok: …and no .tmp left
+| === 1d. a PRD's single DECOMPOSE item, two workers at once: claimed once ===
+|   ok: DECOMPOSE launched exactly once
+|   ok: ... as the PRD's orch session
+|   ok: one orch claim
+|   ok: the claim names the action
+|   ok: claimed_prds reads it
+| === 2. one ready issue: one lane, the other workers idle; none ready: all idle ===
+|   ok: one lane
+|   ok: W2 and W3 idle (rc 1)
+|   ok: nothing claimable: idle
+|   ok: no lane
+|   ok: a COMPLETE repo: rc 2 (idle, resident)
+| === 2b. a free slot is never left while an item is claimable ===
+|   ok: POOL=2 runs two lanes
+|   ok: the third worker waits
+|   ok: W1's lane ended: reaped
+|   ok: ... and its claim released
+|   ok: the freed slot is taken at once
+|   ok: ... by the next issue
+| === 3. chores run every tick while every worker is busy (POOL=1) ===
+|   ok: the claim path still answers DECOMPOSE 41 first
+|   ok: the busy worker claims nothing more (rc 1)
+|   ok: LABEL_READY advanced
+|   ok: CLOSE_PRD advanced
+|   ok: ... the undecomposed PRD is not closed
+|   ok: the inject goal loop was ticked
+|   ok: the reapers ran
+|   ok: the live lane was tended by its owner
+|   ok: ... and watchdogged
+| -- one winner per tick: a worker that does not win chores.lock skips them
+|   ok: chores.lock held elsewhere: none ran
+|   ok: free again: they ran
+|   ok: chores ran once in a tick of one worker
+| === 3a. #614: a small PRD's one child is filed by the chores (FILE_CHILD), no DECOMPOSE session ===
+|   ok: FILE_CHILD advanced for the small PRD
+|   ok: the claim path does not DECOMPOSE it
+|   ok: no decompose session launched
+| === 3b. only ownerless lanes are reaped/checked/watchdogged by the chores ===
+|   ok: the owned lane #5 is left to its owner (goal)
+|   ok: ... and watchdog
+|   ok: the ownerless lane #6 is checked
+|   ok: ... and watchdogged
+|   ok: a dead lane with a LIVE claim is left to its owner (no reap)
+|   ok: the owner reaps it
+|   ok: ... removing the worktree
+|   ok: ... and releases the claim
+| === 3c. #528: a finished lane is reaped once — the owner's reap racing the chores' reap_team / reap_orch ===
+|   ok: the claim is gone
+|   ok: impl, open issue: exactly one reap event
+|   ok: ... one worktree removal
+|   ok: ... one gh issue view
+|   ok: ... one unlock
+| -- closed issue: one merged event, one branch drop
+|   ok: impl, closed issue: exactly one reap event
+|   ok: ... exactly one merged event
+|   ok: ... one local branch drop
+|   ok: ... one gh issue view
+| -- orch lane
+|   ok: the claim is gone
+|   ok: orch: exactly one reap event
+|   ok: ... one worktree removal
+| === 3d. #562: a restarted worker reuses its id — it never tends or releases its dead predecessor's claims ===
+|   ok: worker_claims names no claim a dead pid wrote, though the wid matches
+|   ok: the restarted W1 tends nothing
+|   ok: ... the dead predecessor's claim is still on disk
+|   ok: ... and its worktree is not reaped by W1
+| -- the chores winner reaps the lane exactly once
+|   ok: the worktree was reaped exactly once
+|   ok: the issue was freed exactly once
+|   ok: the claim is gone
+| -- an adopted lane's fresh claim survives the restarted worker's tend
+|   ok: W2's adopted claim is still W2's after W1 tended
+| === 4. a killed worker: its lane is adopted, reaped once, never dispatched twice ===
+|   ok: a dead worker's claim is no claim
+|   ok: the lane still counts (its session is live)
+|   ok: W2 adopted the lane
+|   ok: ... under its own pid
+|   ok: adoption is logged
+|   ok: lane_adopt event carries the worker
+|   ok: a second slot is free: W3 takes #6, not #5
+|   ok: no duplicate dispatch of #5 (one launch: #6)
+|   ok: ... #6
+|   ok: an owned lane is not re-adopted
+| -- the session ends: reaped once, released once
+|   ok: the worktree was reaped exactly once
+|   ok: the claim is released
+|   ok: the issue was freed exactly once
+| -- start --recover: clear_stale_claims drops the claims, the live lanes are adopted from their sessions
+|   ok: recover cleared the stale claims
+|   ok: both lanes are still counted from their sessions
+|   ok: one worker adopted both lanes (adoption can add more)
+|   ok: the orch claim keeps the action from the goal
+|   ok: nothing relaunched
+|   ok: no ready issue left: W2 idle (a lane's issue is not dispatched again)
+| -- a stale claim with no lane behind it is swept
+|   ok: stale impl-77 claim swept
+|   ok: a dead-pid unit claim (main.claim) is swept
+|   ok: a live-pid unit claim is kept
+|   ok: a bug claim is left to its own reaper
+| -- a dead lane's worktree is reaped, by the chores, once its session is gone
+|   ok: the impl worktree is gone
+|   ok: the orch worktree is gone
+|   ok: its issue was freed
+| === 5. planned mode: PLAN.md archived once on completion; nothing else touched ===
+|   ok: PLAN.md left the repo root
+|   ok: archived exactly once
+|   ok: the completion marker is written
+|   ok: no dispatch on a COMPLETE repo (the PRD action does not fire again)
+|   ok: no orch lane spawned
+|   ok: a lane holding a claim is untouched
+|   ok: ... its session still live
+|   ok: no kill-all sweep
+|   ok: the worker reports COMPLETE (rc 2), stays resident
+| === 6. the priority bug worker runs on top of POOL; a pool-taken bug is never also its claim ===
+|   ok: the priority lane's bug is not one of POOL's lanes
+|   ok: the idle pool slot took a bug
+|   ok: ... #9 (not the lane's #8)
+|   ok: claimed as pool-<wid> (never mistaken for the lane's claim)
+|   ok: lane_bug still names only the priority lane's bug
+|   ok: the priority lane cannot claim the pool's bug
+|   ok: the pool's bug is one of POOL's lanes
+|   ok: POOL=1: no second lane
+| -- the owner tends the bug's session and reaps it when it is gone
+|   ok: live bug session: tended, not reaped
+|   ok: ... watchdogged
+|   ok: gone: reaped
+|   ok: claim released
+|   ok: bug worktrees removed
+| -- a pool bug whose worker died is tended by the chores
+|   ok: live: watchdogged by the chores
+|   ok: ... and not reaped
+|   ok: gone: claim released by the chores
+|   ok: a lane-owned claim is never reaped by the chores
+|   ok: ... and no worktree of it was removed
+| === 6b. #540: start --recover orphans a live pool-taken bug lane — it is adopted, not dispatched twice, reaped once ===
+|   ok: W1's pool slot took bug #9
+|   ok: recover dropped the bug claim
+|   ok: the claimless live bug session still counts toward POOL
+|   ok: ...and is found from its session
+|   ok: another worker does not dispatch the live bug a second time
+|   ok: no second spawn
+|   ok: the chores winner adopted the bug as a pool claim
+|   ok: ...naming its ref and live session
+|   ok: one lane, not counted twice once claimed
+|   ok: lane_bug does not mistake the adopted bug for the priority lane's
+|   ok: a second chores tick does not re-adopt
+|   ok: the new owner tends the live session...
+|   ok: ... watchdogged
+|   ok: the session ended: reaped
+|   ok: its worktree was removed exactly once
+|   ok: ...and the claim released
+|   ok: no lane left
+| -- a priority-lane bug claim is never taken over by a pool worker
+|   ok: the live priority claim is untouched
+|   ok: the priority lane's bug session is not one of POOL's lanes
+|   ok: even a dead priority claim is not taken over by adoption
+| -- another repo's bug session is not this fleet's
+|   ok: no claim for a foreign repo's bug
+|   ok: fleet_bug_numbers ignores it
+| === 7. pause: no new claim; a running lane (and a driven goal loop) keeps being tended ===
+|   ok: paused: no claim (rc 3)
+|   ok: nothing launched while paused
+|   ok: W1's running lane is still tended
+|   ok: ... through the watchdog (which drives a goal loop)
+|   ok: no claim for #6
+| === 8a. a lane that fails to spawn: sleep after each failed spawn, claim dropped, no back-to-back re-claim (#539) ===
+|   ok: failed spawn #1: worker_tick rc 6
+|   ok: failed spawn #2: worker_tick rc 6
+|   ok: failed spawn #3: worker_tick rc 6
+|   ok: one spawn attempt per step
+|   ok: ...and a sleep after each one
+|   ok: the claim is released each time
+|   ok: the failed spawn is logged
+| === 8b. a missing HARNESS_CHECKOUT is cloned before the first lane spawns (#539) ===
+|   ok: checkout cloned, then the lane was claimed + spawned
+|   ok: cloned HARNESS_REPO into HARNESS_CHECKOUT
+|   ok: the lane launched
+| === 8c. a checkout that cannot be cloned holds with ONE log line and sleeps — never spins (#539) ===
+|   ok: no checkout, step #1: rc 6
+|   ok: no checkout, step #2: rc 6
+|   ok: no checkout, step #3: rc 6
+|   ok: slept after every step
+|   ok: no lane launched
+|   ok: no claim written
+|   ok: the clone failure is logged once (deduped)
+| -- a non-empty dir that is not a repo is left alone
+|   ok: held
+|   ok: never cloned over it
+|   ok: logged
+| === 9. #538: POOL=1, a slotless CLOSE_PRD ahead of a review-ready PRD must not hide the REVIEW ===
+|   ok: W1 claims on the first tick (not idle behind CLOSE_PRD 60)
+|   ok: one lane launched
+|   ok: ... the REVIEW of the unreviewed PRD 70
+|   ok: the claim names REVIEW
+| === 10a. #643: no launch into a missing or empty worktree ===
+| /c/hx-1280/src/test/../scripts/drive.sh: line 622: /c/hx-1280/tmp/tmp.xNffshiPHn/test_pool_lanes.sh/tmp/tmp.2fkKts5d62/wt/main-i5/.harness-task.md: No such file or directory
+|   ok: the worktree vanished before the render: the lane failed to start
+|   ok: ...no session was launched into the missing dir
+|   ok: ...the claim is dropped
+|   ok: ...the issue is freed again
+|   ok: ...and the refusal is logged
+| -- a dir with no .git (only .claude/) is no worktree
+|   ok: not a git worktree: the lane failed to start
+|   ok: ...nothing launched
+|   ok: ...the claim is dropped
+| -- a render that wrote nothing leaves an empty task file
+|   ok: empty task file: the lane failed to start
+|   ok: ...nothing launched
+|   ok: ...the claim is dropped
+|   ok: ...the issue is freed again
+| -- the happy path still launches
+|   ok: a worktree with its task file: the lane starts
+|   ok: ...and launches
+| === 10b. #643: reap spares a claimless lane younger than the launch grace ===
+|   ok: a fresh claimless worktree survives reap_team
+|   ok: ...no removal
+|   ok: ...its issue is not unlocked
+|   ok: ...nor by a second reap_team inside the grace
+|   ok: past the grace the dead lane's worktree is reaped as before
+|   ok: ...and its issue unlocked
+| -- a lane whose session did launch and died is reaped at once, however young (launch_failed path, #596)
+|   ok: its worktree is reaped
+|   ok: ...as a launch_failed
+| -- a claim written after reap_team's first is_claimed check keeps the worktree (re-checked under pool.lock)
+|   ok: the worktree is kept
+|   ok: ...no removal
+|   ok: ...its issue is not unlocked
+|   ok: ...the claim is untouched
+|   ok: pool.lock was released
+| === 10c. #643: adoption validates an impl lane ===
+|   ok: a worktree on issue/6 with its task file is adopted
+|   ok: a live session with no worktree dir at all is not adopted
+|   ok: a dir with only .claude/ is not adopted
+|   ok: a worktree on another branch is not adopted
+|   ok: the no-worktree session was killed
+|   ok: the .claude/-only session was killed
+|   ok: the wrong-branch session was killed
+|   ok: the sound lane's session was not
+|   ok: the log names the session and the reason
+|   ok: lane_adopt_rejected event names the lane and the reason
+|   ok: ...one per rejected lane
+| -- a worktree without its task file is rejected too
+|   ok: no task file: not adopted
+| -- an orch lane is not subject to the impl check
+|   ok: an orch session is adopted as before
+| === 10d. #643: a live legacy unit claim is warned about once per pid ===
+|   ok: one WARN for the live legacy worker, however many ticks
+|   ok: ...it names the claim
+|   ok: ...and the claim stays (fleet_roll owns stopping it)
+| ── 233/233 passed
+| == test_quota_park.sh ==
+| === 1. the label keeps an issue out of dispatch; the freed slot goes to the next ready issue ===
+|   ok: a quota-parked issue is never dispatched; the slot goes to the next claimable issue
+|   ok: ...with nothing else claimable nothing is dispatched
+|   ok: a parked issue is not reported STUCK by status
+|   ok: the bug lane leaves a quota-parked bug alone too
+|   ok: issuelib waiting-quota lists the parked issue
+|   ok: ...and the winsma list does not
+|   ok: the label gone: dispatched, once
+| === 2. ACCEPTANCE: a parked session is DONE, its slot is freed (count_team_sessions drops), never PAUSED ===
+|   ok: mid-swap (still agent-working): the lane is left alone
+|   ok: waiting-quota, no agent-working: the session's goal is satisfied
+|   ok: before the park: two sessions hold two slots
+|   ok: check_session_goal ends the parked lane's session
+|   ok: count_team_sessions drops: the slot is free
+|   ok: the #417 self-park nudge never touches a parked issue
+| === 3. ACCEPTANCE: at the reset the parked issue is re-dispatched exactly once, as a resume; not before ===
+|   ok: the park spec is in the run dir
+|   ok: two hours before the reset: not woken
+|   ok: the reset passed: exactly one label removed
+|   ok: ...the one of #222
+|   ok: one wait_done event
+|   ok: ...the log says why
+|   ok: ...and the spent park spec is forgotten
+|   ok: a laggy snapshot does not wake it again
+|   ok: #222 is dispatched with the rest, once
+|   ok: ...through the resume path, from the pushed branch
+| === 4. a usage hold, a stagger and a late snapshot: the wake waits for each ===
+|   ok: acctA is on a usage hold: #222 stays parked; #333 (acctB, no hold) is woken
+|   ok: ...#333 is the one woken
+|   ok: the hold cleared: #222 is woken at the next tick
+|   ok: two parks due in the same tick: staggered, one wake (the other waits for the next window)
+|   ok: ...and the next tick wakes the other
+|   ok: a label with no spec on this host (a lost run dir) is woken, not parked for ever
+|   ok: no parked issue: no gh call at all
+| === 5. a file park wakes when its file appears, or its deadline passes ===
+|   ok: the file is not there: still parked
+|   ok: the file appeared: woken
+| === 5a. a file park whose job is gone is woken at once, with a comment (#1275) ===
+|   ok: the job dir is there, no file: still parked
+|   ok: ...and no comment
+|   ok: the job's directory is gone: woken on the next tick, long before the deadline
+|   ok: ...with ONE comment on the issue
+| gh issue comment 222 -R acme/widget --body The job this issue was parked for died before it finished (producer gone: C:\hx-1280\tmp\tmp.xNffshiPHn\test_quota_park.sh\tmp\tmp.KmMx8CvXhz\job no longer exists, so C:\hx-1280\tmp\tmp.xNffshiPHn\test_quota_park.sh\tmp\tmp.KmMx8CvXhz\job\drive.out.rc can never appear). The run is lost: restart it when this issue resumes, and keep its files and process outside $TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), started detached from the session (#1275).
+|   ok: ...saying the run died and must be restarted
+|   ok: ...and the log names the reason
+|   ok: a recorded producer pid that is dead, no file: woken
+|   ok: ...with the pid in the comment
+|   ok: the file appeared: woken as before
+|   ok: ...with no 'job died' comment
+|   ok: ...and the old reason in the log
+| === 5b. scripts/quota-park.sh itself: the handoff, one label edit, and the refusals ===
+| warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+|   ok: a clean, pushed branch parks
+|   ok: ...the handoff comment leads with the harness-handoff marker for the issue and branch
+|   ok: ...and says when the issue is re-dispatched
+|   ok: ...ONE label edit
+|   ok: ...that swaps agent-working for waiting-quota
+|   ok: a dirty worktree is refused
+|   ok: ...saying why
+|   ok: ...with no gh call: the lane keeps agent-working
+| warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+|   ok: an unpushed HEAD is refused
+|   ok: ...saying so
+|   ok: HARNESS_PARK_CHECK_PUSHED=0 skips the push check
+|   ok: a non-numeric issue is refused
+| === 6. wired into the pool's chores, the label is seeded, configurable and documented ===
+|   ok: worker_chores runs quota_wake_tick
+|   ok: the label defaults to waiting-quota
+|   ok: seed.sh seeds it
+|   ok: init.sh writes it
+|   ok: docs/reference.md documents the label
+|   ok: the LONG WAITS prompt tells a lane to park a wait that is hours away
+| ── 61/61 passed
+| == test_status_orphaned.sh ==
+|   ok: PR with no issue and no lane -> orphaned
+|   ok: branch names an open issue -> not orphaned
+|   ok: closes an open issue -> not orphaned
+|   ok: closed issue but live lane -> not orphaned
+|   ok: closes only a closed issue, no lane -> orphaned
+|   ok: gh could not list issues -> nothing marked orphaned
+|   ok: ⚠ orphaned prints as UTF-8 under python3 -I with UTF-8 mode off (#1280)
+|   ok: …with LF line endings
+| ── status orphaned PRs ok
+| == test_doctor.sh ==
+|   ok: lock_holders: no holder → empty
+|   ok: lock_holders: reports the holding pid
+|   ok: lock_free: free file is acquirable
+|   ok: lock_free: held lock is not acquirable
+|   ok: lock_free: leaves no holder behind (re-acquirable after probing)
+|   ok: tracked_worker_pid: recorded pid is tracked
+|   ok: tracked_worker_pid: unrecorded pid is not tracked
+|   ok: doctor_pidfiles: reports 1 stale pidfile
+|   ok: doctor_pidfiles: report mode leaves the file in place
+|   ok: doctor_pidfiles --fix: stale pidfile removed
+|   ok: doctor_main: clean env is healthy (exit 0)
+|   ok: doctor_main: stale pidfile makes it unhealthy (exit 1)
+|   ok: doctor_main --fix: clears the problem (exit 0)
+|   ok: doctor_main --fix actually removed the stale pidfile
+| == doctor_main rejects an unknown argument (#1120) ==
+|   ok: doctor_main -x: exit 2
+|   ok: doctor_main -x: names the option on stderr
+|   ok: doctor_main -x: prints the usage on stderr
+|   ok: doctor_main -x: nothing on stdout (no doctor run)
+|   ok: doctor_main -: exit 2
+|   ok: doctor_main -: names the option on stderr
+|   ok: doctor_main -: prints the usage on stderr
+|   ok: doctor_main -: nothing on stdout (no doctor run)
+|   ok: doctor_main --flag: exit 2
+|   ok: doctor_main --flag: names the option on stderr
+|   ok: doctor_main --flag: prints the usage on stderr
+|   ok: doctor_main --flag: nothing on stdout (no doctor run)
+|   ok: doctor_main --fx: exit 2
+|   ok: doctor_main --fx: names the option on stderr
+|   ok: doctor_main --fx: prints the usage on stderr
+|   ok: doctor_main --fx: nothing on stdout (no doctor run)
+|   ok: doctor_main extra: exit 2
+|   ok: doctor_main extra: names the option on stderr
+|   ok: doctor_main extra: prints the usage on stderr
+|   ok: doctor_main extra: nothing on stdout (no doctor run)
+|   ok: doctor_main --fix -x: exit 2
+|   ok: doctor_main --fix -x: the stale pidfile was not cleared
+|   ok: doctor_main: a newline in the argument cannot split the error
+|   ok: doctor_main --help: still exit 0
+| == doctor reports and --fix prunes stale fleet-registry entries ==
+|   ok: doctor reports the stale entry
+|   ok: doctor names the dead fleet
+|   ok: doctor's stale-entry message does not leak the .harness suffix
+|   ok: doctor counts it as a problem
+|   ok: report-only leaves the entry in place
+|   ok: --fix prunes the stale entry
+|   ok: --fix never prunes a live fleet
+|   ok: doctor does not call a run_dir-less poller entry stale
+|   ok: and counts no problem for it
+|   ok: --fix never claims to prune a poller entry it cannot remove
+| == doctor_main's summary wording covers a stale fleet-registry entry, not just locks/pidfiles ==
+|   ok: doctor_main: a stale fleet-registry entry alone makes it unhealthy (exit 1)
+|   ok: doctor_main's verdict line (not just the section header) mentions the fleet registry
+| == #1144: doctor warns when the tmux server's global env holds the Claude Code session's variables ==
+|   ok: no tmux server running: doctor is healthy
+|   ok: …and silent about the tmux server environment
+|   ok: a clean server: doctor is healthy
+|   ok: …and silent
+|   ok: a leaked server: doctor reports a problem
+|   ok: …names CLAUDECODE
+|   ok: …names CLAUDE_CODE_CHILD_SESSION
+|   ok: …names CLAUDE_CODE_SESSION_ID
+|   ok: …and the fix
+|   ok: report mode leaves the server alone
+|   ok: doctor --fix: done (exit 0)
+|   ok: …the variables are gone from the server's global env
+|   ok: …and nothing else
+|   ok: after --fix: healthy again
+| ── 64/64 passed
+| == test_safe_directory.sh ==
+| == ensure_safe: the global config is untouched, git still sees the entries ==
+|   ok: GIT_CONFIG_GLOBAL unchanged
+|   ok: no global safe.directory entry
+|   ok: git sees both dirs, once each
+|   ok: two entries, the repeat added none
+|   ok: the user's own global settings still apply
+| == a user's own GIT_CONFIG_* entries are kept ==
+|   ok: user entry 0 kept, safe.directory appended at 1
+| == lane_safe_env: the lane gets the checkout and worktree by -e ==
+|   ok: COUNT is 2
+|   ok: checkout is entry 0
+|   ok: worktree is entry 1
+|   ok: hermes passthrough names them
+| == a lane launch leaves the global config unchanged ==
+|   ok: launch_agent: GIT_CONFIG_GLOBAL unchanged
+|   ok: launch_agent passed the worktree safe.directory to the session
+| == the source never writes a global/system git config ==
+|   ok: no 'git config --global --add' in scripts/
+|   ok: ensure_safe has no --global
+| ── 14/14 passed
+| == test_cli_copilot.sh ==
+|   ok: caller-set session id
+|   ok: effort flag
+|   ok: model flag
+|   ok: everything allowed
+|   ok: the agent may not stop on a question
+|   ok: no update mid-fleet
+|   ok: the bootstrap is the -i prompt
+|   ok: an operator's COPILOT_HOME reaches the pane
+|   ok: no COPILOT_HOME, no lane model/effort: the configured flags as they are
+|   ok: the lane's model and effort replace the configured ones (--reasoning-effort is effort's alias)
+|   ok: trust is a trustedFolders entry
+|   ok: cli_trusted reads it back
+|   ok: another dir is not trusted by it
+|   ok: the comment header is kept
+|   ok: every other key is kept
+|   ok: …and every other folder
+|   ok: trusting twice writes one entry
+|   ok: a fresh home gets a config.json with the entry
+|   ok: trust takes the lock beside config.json and leaves none held
+|   ok: the trust dialog is not the prompt
+|   ok: busy fixture is busy
+|   ok: a turn before its first tool call is busy
+|   ok: the first Escape's hint is still busy
+|   ok: an interrupted turn prints its line
+|   ok: …and is back at the prompt
+|   ok: the prompt line is the box's, not the echo above it
+|   ok: text typed mid-turn is steered into it, never queued in the box
+|   ok: the rate-limit menu is a limit menu
+|   ok: …and a dialog, never a prompt
+|   ok: copilot draws no turn timer
+|   ok: a skill is a slash command (skill.txt)
+|   ok: …as the matrix's handoff-skill fixture says
+|   ok: …as the capture ran one
+|   ok: agentStop caps at 8 blocks, below HARNESS_IMPL_MAXITER: Harness drives
+|   ok: the session id is the one the launch set
+|   ok: the captured session id is the loop run's session.start
+|   ok: no transcript before the session wrote one
+|   ok: transcript path from the id
+|   ok: usage: input without the cache reads/writes, per model
+|   ok: the reply to the last prompt (the loop run's second turn)
+|   ok: …keyed by that prompt's event id
+|   ok: a sub-agent's own prompt and replies are not the session's
+|   ok: the sub-agent ran its shell with no prompt
+|   ok: no reply while the last prompt's turn runs
+|   ok: an aborted turn has ended, with an empty reply
+|   ok: a prompt's first model call ended but its next one runs: no reply yet
+| 12:59:27 [harness] goal loop: hz-max-i8 ended a turn without its promise — 🔄 Ralph iteration 2
+| 12:59:31 [harness] goal loop: hz-max-i8 ended its loop (promise or max iterations)
+|   ok: max_iterations ends the driven loop after one re-prompt
+| 12:59:37 [harness] watchdog: hz-busy-i9 parked at its idle prompt by the usage limit — resumed once after the usage hold clears and the reset time passes (#1066)
+|   ok: a busy or limit-parked pane is not re-prompted
+|   ok: an injector parked at a limit is not re-prompted
+| 12:59:44 [harness] goal loop: hz-inject-main ended its loop (promise or max iterations)
+| 12:59:44 [harness] reaped finished inject session hz-inject-main (ralph loop ended)
+|   ok: an injector's promise ends its loop and the injector is reaped
+| 12:59:48 [harness] goal loop: hz-mid-i10 ended a turn without its promise — 🔄 Ralph iteration 2
+|   ok: a promise announced before the turn's last message does not end the loop
+| 12:59:52 [harness] goal loop: hz-err-i11 ended a turn without its promise — 🔄 Ralph iteration 2
+| 12:59:57 [harness] goal loop: hz-err-i11 ended its loop (promise or max iterations)
+|   ok: a promise given with the transient-error line still on screen ends the loop
+|   ok: a paused bug lane drains a driven goal loop by polling its watchdog until the session ends
+|   ok: the chat quota is the window; completions (editors only) and a no-entitlement quota are not
+| 
+|   ok: a passed reset is no window
+|   ok: the binary is the only prerequisite
+|   ok: …beside the handoff skill, where copilot loads skills (#303)
+|   ok: init offers copilot
+| TIMEOUT: test_cli_copilot.sh ran past HARNESS_TEST_TIMEOUT=600s
+| Terminated                 ( cli_load "$cli" || exit 1; [[ -z $MCACHE ]] || { CELLS="$RUN_DIR/$cli.cells"; : > "$CELLS"; }; matrix_stub; F="$FIX/$cli"; WD="$RUN_DIR/$cli-wd"; mkdir -p "$WD"; git -C "$WD" init -q; printf 'GOAL: UNIQUE_TASK_MARKER\n' > "$WD/.harness-task.md"; SID="$(cat "$F/session")"; MODEL="$(cat "$F/model")"; plant_cli_home "$cli" "$WD"; cell "$cli" fixtures-recorded test -s "$F/VERSION"; line=""; lane=""; want launch-bootstrap-prompt launch-no-task-text && line="$(cli_launch "$WD" "$SID" "$MODEL" high)"; want launch-bootstrap-prompt && cell "$cli" launch-bootstrap-prompt has "$HARNESS_BOOTSTRAP_PROMPT" "$line$(cli_first_input high)"; cell "$cli" launch-no-task-text lacks UNIQUE_TASK_MARKER "$line"; want launch-model launch-effort-once && lane="$(lane_launch "$RUN_DIR/$cli-lane" "$MODEL" low)"; cell "$cli" launch-model has "$MODEL" "$lane"; cell "$cli" launch-effort-once effort_once_ok "$lane" low; cell "$cli" launch-role-model role_launch_ok "$MODEL" low; cell "$cli" session-id session_id_ok; cell "$cli" idle-is-prompt cli_pane_prompt "$(pane "$cli" idle)"; cell "$cli" idle-is-not-busy not cli_pane_busy "$(pane "$cli" idle)"; cell "$cli" busy-is-busy every_busy_is_busy "$cli"; if [[ -f "$F/trust.txt" ]]; then
+|     cell "$cli" trust-dialog-is-not-prompt not cli_pane_prompt "$(pane "$cli" trust)";
+| else
+|     if [[ -s "$F/trust.na" ]]; then
+|         na "$cli" trust-dialog-is-not-prompt "$(cat "$F/trust.na")";
+|     else
+|         cell "$cli" trust-dialog-is-not-prompt false;
+|     fi;
+| fi; cell "$cli" transient-stalls session_stalled "$(pane "$cli" transient)"; cell "$cli" idle-never-stalls not session_stalled "$(pane "$cli" idle)"; cell "$cli" busy-never-stalls no_busy_stalls "$cli"; cell "$cli" limit-parks session_limit_idle "$(pane "$cli" limit)"; cell "$cli" transient-is-not-limit not session_limit_idle "$(pane "$cli" transient)"; if [[ -s "$F/trust.na" ]] && trust_noop; then
+|     na "$cli" trust-pre-accepted "$(cat "$F/trust.na")";
+| else
+|     cell "$cli" trust-pre-accepted trust_ok;
+| fi; cli_trust "$WD"; if [[ -s "$F/bypass-subagent.na" ]]; then
+|     na "$cli" bypass-covers-subagents "$(cat "$F/bypass-subagent.na")";
+| else
+|     cell "$cli" bypass-covers-subagents bypass_ok;
+| fi; cell "$cli" done-signal done_signal_ok "$WD"; cell "$cli" loop-mode loop_ok; want transcripts-found && cell "$cli" transcripts-found test -n "$(cli_transcripts "$WD" "$(cli_session_id "$WD" "$SID")")"; want usage-from-transcript && cell "$cli" usage-from-transcript same "$(cli_usage "$(cli_transcripts "$WD" "$(cli_session_id "$WD" "$SID")" | head -1)" | sort)" "$(sort "$F/usage.expected")"; cell "$cli" stats-launch-model-effort launch_event_ok "$MODEL" low; cell "$cli" stats-session-end-usage session_end_usage_ok "$WD" "$SID"; if [[ -s "$F/usage-windows.na" ]]; then
+|     na "$cli" usage-windows "$(cat "$F/usage-windows.na")";
+| else
+|     cell "$cli" usage-windows usage_windows_ok "$cli";
+| fi; cell "$cli" checkpoint-skill checkpoint_skill_ok; cell "$cli" handoff-skill-installed handoff_skill_ok; cell "$cli" prompt-skills-installed prompt_skills_ok; cell "$cli" operator-skills operator_skills_ok; cell "$cli" pause-force-resume-other-host pause_resume_ok; cell "$cli" send-and-kill send_and_kill_ok; cell "$cli" inject-sessions inject_ok; cell "$cli" bug-lane-triage-fix bug_lane_ok; cell "$cli" review-gauntlet review_ok; cell "$cli" supervisor-frozen-session frozen_ok limit; if [[ -f "$F/trust.txt" ]]; then
+|     cell "$cli" supervisor-skips-trust-dialog frozen_ok trust;
+| else
+|     if [[ -s "$F/trust.na" ]]; then
+|         na "$cli" supervisor-skips-trust-dialog "$(cat "$F/trust.na")";
+|     else
+|         cell "$cli" supervisor-skips-trust-dialog false;
+|     fi;
+| fi; cell "$cli" rtdd-event-context rtdd_event_ok; cell "$cli" prereqs-named prereqs_ok; cell "$cli" init-wizard-choice init_choice_ok; headless_rows "$cli"; mcache_publish "$cli"; (( TSV )) || finish )
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/prompt-skills-copilot/home/.copilot/skills/subagent-task-tree': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/role-copilot-hz-role-i7/.git/hooks/pre-receive.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/role-copilot-hz-role-p7/.git/hooks/pre-applypatch.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/rtdd-copilot/.git/hooks/applypatch-msg.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/rtdd-copilot/.git/objects/info': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/rtdd-copilot/.git/refs/tags': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/sid-copilot/.git/hooks/push-to-checkout.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/sid-copilot/.git/objects/pack': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/sid-copilot/.git/refs/heads': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/subagent/main-i7': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/worktrees/main-i7/.git/hooks/pre-merge-commit.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/worktrees/main-i7/.git/hooks/push-to-checkout.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/worktrees/main-i7/.git/objects/info': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/worktrees/orch-acme_widget-p7/.git/hooks/update.sample': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/state/worktrees/triage-acme_widget-i9/.git/objects/info': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/tmproot/hzt-2098720332': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/tmproot/hzt-2420313481': Permission denied
+| rm: cannot remove '/c/hx-1280/tmp/tmp.xNffshiPHn/test_cli_copilot.sh/tmp/tmp.MDiKEIQR4T/trust-copilot/.git/info': Permission denied
+| == test_portable.py ==
+|   ok: HARNESS_PLATFORM=windows forces the Windows branch
+|   ok: HARNESS_PLATFORM=posix forces the POSIX branch
+|   ok: default follows sys.platform
+|   ok: the POSIX branch is not used on a Windows host (pid_alive via os.kill): the engine takes its Windows branch here
+|   ok: [windows] winpid_of reads /proc/<pid>/winpid
+|   ok: [windows] a STILL_ACTIVE process is alive
+|   ok: [windows] a process with an exit code is not
+|   ok: [windows] a winpid OpenProcess cannot find is not
+|   ok: [windows] an access-denied process exists (alive)
+|   ok: [windows] an MSYS pid with no winpid is not
+|   ok: [windows] garbage is not
+|   ok: [windows] every opened handle is closed ([('h', 5000), ('h', 5001)])
+|   ok: [windows] winpid_of asks bash for /proc/<pid>/winpid
+|   ok: [windows] … and pid_alive sees that bash alive
+|   ok: [windows] … and gets None for a pid MSYS does not know
+|   ok: bash_exe is the first bash on PATH, as a full path
+|   ok: … and HARNESS_BASH wins over PATH
+|   ok: … and falls back to the bare name when there is none
+|   ok: the POSIX branch is not used on a Windows host (lock_nb via fcntl.flock): the engine takes its Windows branch here
+|   ok: [windows] lock_nb locks byte 0 with LK_NBLCK ((2, 1, 0))
+|   ok: [windows] lock_nb leaves the file position where it was
+|   ok: [windows] lock_nb on a held file raises BlockingIOError (msvcrt's error translated)
+|   ok: [windows] unlock uses LK_UNLCK
+|   ok: [windows] after unlock another handle takes it
+|   ok: stats.py does not import fcntl (native Windows has none)
+|   ok: [windows] stats.append_event appends under msvcrt locking
+|   ok: [windows] … lock then unlock ([(2, 1, 0), (0, 1, 0)])
+|   ok: [windows] a held lock makes the append give up (False)
+|   ok: only the unlocked append landed
+|   ok: fleetview.pid_alive reads the pid file and asks portable.pid_alive
+|   ok: fleetview.pid_alive: no pid file is not alive
+|   ok: web_data.claim_alive asks portable.pid_alive
+|   ok: resolve_argv: a bash script first on PATH runs under bash, ahead of the real gh.EXE after it
+|   ok: resolve_argv: a PATHEXT shim in an earlier dir wins
+|   ok: resolve_argv: no shebang / not on PATH is left as it was
+|   ok: resolve_argv: POSIX argv is untouched
+|   ok: [windows] native_path: /c/x -> C:/x
+|   ok: [windows] native_path: C:\x -> C:/x (one spelling, no backslash)
+|   ok: [windows] native_path: C:/x stays
+|   ok: [windows] posix_path: C:\x\y -> /c/x/y
+|   ok: [windows] posix_path: C:/x -> /c/x
+|   ok: [windows] posix_path: an MSYS path stays
+|   ok: [windows] a bare drive both ways
+|   ok: [windows] a relative path only loses its backslashes
+|   ok: [windows] native_path: /tmp/x goes through cygpath -m
+|   ok: [posix] both are the identity
+| ── passed (0 failure(s))
+| == run.sh: 10/13 test files passed ==
+| FAILED: test_wait_park.sh
+| FAILED: test_waitlib.py
+| FAILED: test_cli_copilot.sh
+######## end of run.sh output
+== run.sh: 10/13 test files passed ==
+FAILED: test_wait_park.sh
+FAILED: test_waitlib.py
+FAILED: test_cli_copilot.sh
+SUITE-RESULT 3 failed
+WS-EXIT 1
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1280
+credentials: GH_TOKEN written nowhere new
+[06:10:33] cleanup: winsma clean (no hx-1280, lock released, no run task or process)
+[06:10:33] run: FAILED at command
