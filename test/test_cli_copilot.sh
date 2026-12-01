@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 3600
 # test_cli_copilot.sh — PRD #189 / #259: the `copilot` adapter's own seams, beyond the shared matrix rows.
 # Every fact asserted here is a row of docs/cli-capabilities.md § `copilot`, read off the fixtures in
 # test/fixtures/cli/copilot/ (README.md there says how each was captured).
