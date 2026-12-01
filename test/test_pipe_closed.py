@@ -382,7 +382,8 @@ def test_update_rollback_into_a_closed_pipe_flips_and_redeploys():
         with open(os.path.join(hh, "releases", ".installed"), "w", newline="\n") as f: f.write("v0.1.0\nv0.2.0\n")
         rc, err = _into_head0([BASH, harness, "update", "--rollback"], env, proj)
         assert rc == 0, (rc, err)
-        assert os.readlink(os.path.join(hh, "engine")) == "releases/v0.1.0"
+        tgt = os.readlink(os.path.join(hh, "engine"))   # #1281: native Windows spells a link's target with backslashes (and may make it absolute)
+        assert tgt.replace("\\", "/").rstrip("/").split("/")[-1] == "v0.1.0" and tgt.replace("\\", "/").rstrip("/").split("/")[-2:-1] in (["releases"], []), ("the engine link", tgt)
         assert open(os.path.join(hh, "releases", ".installed")).read().split()[-1] == "v0.1.0", "the rollback was not recorded"
 
 

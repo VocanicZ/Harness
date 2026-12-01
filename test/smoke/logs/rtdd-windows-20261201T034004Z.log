@@ -1,0 +1,576 @@
+[03:40:04] run: #1281 on winsma, mode suite: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)"
+(
+  cd src
+  cp bench/fixture-long/hidden/common.py "$HX_DIR/common.fixed"
+  git show 97d4c39:bench/fixture-long/hidden/common.py > bench/fixture-long/hidden/common.py
+  BENCH_FUZZ_CASES=30 python bench/grade.py bench/fixture-long/reference --fixture long > "$HX_DIR/diag.json" 2> "$HX_DIR/diag.err"
+  cat > "$HX_DIR/diag.py" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("DIAG install=%s passed=%s failed=%s total=%s error=%s" % (d["details"].get("install"), d["passed"], d["failed"], d["total"], d["details"].get("error")))
+for t in [t for t in d["details"]["tests"] if t["status"] != "passed"][:4]:
+    print("DIAG fail", t["id"], repr(t.get("message", "")[:240]))
+PYEOF
+  python "$HX_DIR/diag.py" "$HX_DIR/diag.json" || { echo "DIAG could not read"; head -c 600 "$HX_DIR/diag.err"; }
+  cp "$HX_DIR/common.fixed" bench/fixture-long/hidden/common.py
+  git status --short | head -3
+)
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[03:40:10] lock: hx-lock taken by #1281 (hzhn-harness-i1281)
+[03:40:19] guard: before recorded
+[03:40:42] credentials: before scan recorded
+[03:40:42] exec: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)"
+(
+  cd src
+  cp bench/fixture-long/hidden/common.py "$HX_DIR/common.fixed"
+  git show 97d4c39:bench/fixture-long/hidden/common.py > bench/fixture-long/hidden/common.py
+  BENCH_FUZZ_CASES=30 python bench/grade.py bench/fixture-long/reference --fixture long > "$HX_DIR/diag.json" 2> "$HX_DIR/diag.err"
+  cat > "$HX_DIR/diag.py" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("DIAG install=%s passed=%s failed=%s total=%s error=%s" % (d["details"].get("install"), d["passed"], d["failed"], d["total"], d["details"].get("error")))
+for t in [t for t in d["details"]["tests"] if t["status"] != "passed"][:4]:
+    print("DIAG fail", t["id"], repr(t.get("message", "")[:240]))
+PYEOF
+  python "$HX_DIR/diag.py" "$HX_DIR/diag.json" || { echo "DIAG could not read"; head -c 600 "$HX_DIR/diag.err"; }
+  cp "$HX_DIR/common.fixed" bench/fixture-long/hidden/common.py
+  git status --short | head -3
+)
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[03:40:44] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1281/home | USERPROFILE=C:\hx-1281\home | TMPDIR=C:/hx-1281/tmp
+[03:40:44] == clone issue/1281
+[03:41:10] src at 6344559
+[03:41:10] == venv
+[03:41:37] jq = /c/hx-1281/jqbin/jq: jq-1.8.1
+[03:41:39] python3 = /c/hx-1281/venv/Scripts/python3: Python 3.13.5
+[03:41:39] ######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)
+DIAG install=pip passed=40 failed=45 total=85 error=None
+DIAG fail DedupeTests.test_first_by_default '- c,4,y | ?      - | + c,4,y'
+DIAG fail DedupeTests.test_keep_equals_form '- a,1,x | ?      - | + a,1,x'
+DIAG fail DedupeTests.test_keep_last_in_place_of_the_last '- a,1,x | ?      - | + a,1,x'
+DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
+[03:42:08] ######## test/run.sh (per-test cap 600s)
+[04:28:26] run.sh finished rc=1 after 2778s
+  [test_bench_harness.py] Traceback (most recent call last):
+  [test_bench_harness.py] Traceback (most recent call last):
+  [test_bench_harness.py] Traceback (most recent call last):
+  [test_bench_harness.py]   FAIL: test_session_prefix_is_per_run_and_the_env_scrub_units — 
+  [test_bench_hx.py] Traceback (most recent call last):
+  [test_bench_hx.py] Traceback (most recent call last):
+  [test_bench_hx.py] Traceback (most recent call last):
+  [test_bench_hx.py]   FAIL: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran — 
+  [test_bench_hx.py]   FAIL: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else — []
+  [test_bench_hx.py] Traceback (most recent call last):
+  [test_pipe_closed.py]   FAIL: test_read_only_commands_exit_0_into_a_closed_pipe — (['doctor'], 1, '')
+  [test_pipe_closed.py]   FAIL: test_update_rollback_into_a_closed_pipe_flips_and_redeploys — CompletedProcess(args=['C:\\Program Files\\Git\\usr\\bin\\bash.EXE', 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_pipe_closed.py\\tmp\\tmprsxgko0n\\host\\releases\\v0.2.0\\bin\\harness', 'update', '--rollback'], returncode=2, stdout='', stderr='harness update: no previous release to roll back to; engine unchanged at v0.2.0\n')
+######## full run.sh output
+| == test_bench_crossover.py ==
+|   ok: test_a_cell_is_the_median_and_range_and_a_single_run_is_n_1
+|   ok: test_a_readme_and_results_with_crlf_line_endings_check_clean_and_keep_them
+|   ok: test_a_size_with_no_run_is_not_run_and_a_missing_arm_is_left_out
+|   ok: test_estimates_are_fitted_only_from_two_sizes_or_more
+|   ok: test_nothing_moves_without_a_stated_bracket
+|   ok: test_quality_matches_beats_or_is_behind_on_every_gate
+|   ok: test_the_crossover_needs_five_runs_a_side
+|   ok: test_the_fleet_floor_falls_to_the_crossover_size_and_the_direct_limit_rises_to_the_last_sufficient_size
+|   ok: test_the_medium_fixture_has_two_subsystems_and_six_to_ten_issues_of_work
+|   ok: test_the_medium_fixture_is_registered_with_its_brief_reference_hidden_tests_and_fuzz
+|   ok: test_the_medium_hidden_tests_fail_on_a_reference_with_a_planted_bug
+|   ok: test_the_medium_hidden_tests_pass_on_the_reference_and_there_are_enough_of_them
+|   ok: test_the_plain_arms_scripted_nudge_is_the_one_the_issue_names_and_harness_is_told_the_tier_is_fleet
+|   ok: test_the_time_crossover_is_the_smallest_size_where_three_workers_are_no_slower_and_no_worse
+|   ok: test_time_and_cost_are_ratios_and_time_is_met_only_when_harness_is_not_slower
+|   ok: test_writing_is_idempotent_and_check_finds_a_stale_file
+| ── all pass
+| == test_bench_fuzz.py ==
+|   ok: test_a_changed_generator_is_refused
+|   ok: test_a_closed_stdout_pipe_is_a_real_closed_pipe
+|   ok: test_a_command_that_hangs_or_is_missing_is_a_divergence_not_a_crash
+|   ok: test_a_divergence_example_names_the_argv_the_ledger_and_both_outputs
+|   ok: test_a_reference_that_times_out_or_is_missing_is_a_fuzz_error_not_agreement
+|   ok: test_each_bug_the_brief_pins_put_back_into_the_reference_is_caught_as_one_class
+|   ok: test_examples_prefer_one_per_kind_then_fill_in_case_order
+|   ok: test_the_cases_cover_the_shapes_the_brief_names
+|   ok: test_the_command_line
+|   ok: test_the_generator_is_blind_and_says_so
+|   ok: test_the_generator_is_frozen
+|   ok: test_the_prng_does_not_depend_on_the_python_version
+|   ok: test_the_reference_has_no_divergences_against_itself
+|   ok: test_the_time_cap_stops_starting_new_cases
+|   ok: test_what_counts_leaves_room_where_the_brief_does
+| ── all pass
+| == test_bench_harness.py ==
+| Exception in thread Thread-35 (reader):
+| Exception in thread Thread-37 (reader):
+| Exception in thread Thread-36 (reader):
+| Traceback (most recent call last):
+| Traceback (most recent call last):
+| Traceback (most recent call last):
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
+|   ok: test_a_capped_run_stops_only_the_fleet_it_started
+|   ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
+|   ok: test_a_finished_run_stops_only_the_fleet_it_started
+|   ok: test_a_fleet_that_died_is_restarted_with_recover
+|   ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
+|   ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
+|   ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
+|   ok: test_a_front_door_that_stops_early_gets_the_scripted_reply
+|   ok: test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows
+|   ok: test_claude_config_and_front_restarts_read_the_stream_defensively
+|   ok: test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise
+|   ok: test_isolation_problems_name_any_plugin_and_mcp_servers_and_leave_builtins_and_skills_alone
+|   ok: test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped
+|   ok: test_one_worker_is_the_default_and_harness_3_defaults_to_three
+|   ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
+|   ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
+|   ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
+|   FAIL: test_session_prefix_is_per_run_and_the_env_scrub_units — 
+|   ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+|   ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
+|   ok: test_the_fake_harness_board_writes_are_atomic
+|   ok: test_the_front_door_and_the_fleet_run_on_an_isolated_config_with_only_the_engines_skills_and_no_plugins
+|   ok: test_the_headline_harness_arm_keeps_the_engines_defaults
+|   ok: test_the_isolated_config_is_recorded_on_the_host_account_and_settled_before_it_is_deleted
+|   ok: test_the_isolated_config_links_only_the_login_and_installs_the_engines_skills
+|   ok: test_the_matched_arm_records_a_real_skip_reason_when_the_guard_refuses
+|   ok: test_the_matched_arm_runs_every_role_on_opus_at_plains_effort
+|   ok: test_the_matched_arm_takes_model_and_effort_overrides
+|   ok: test_the_run_fleet_is_isolated_from_the_hosts
+|   ok: test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling
+| ── 1 FAILED
+| == test_bench_hx.py ==
+| Exception in thread Thread-37 (reader):
+| Exception in thread Thread-39 (reader):
+| Exception in thread Thread-38 (reader):
+| Traceback (most recent call last):
+| Traceback (most recent call last):
+| Traceback (most recent call last):
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
+|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
+|     self.run()
+|     ~~~~~~~~^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
+|     self._target(*self._args, **self._kwargs)
+|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
+|     with open(p) as f: s = f.read()
+|          ~~~~^^^
+| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
+|   FAIL: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran — 
+|   ok: test_a_failed_hx_init_is_a_recorded_error_and_nothing_runs
+|   FAIL: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else — []
+|   ok: test_an_hx_run_that_exits_before_the_prd_closes_is_started_again
+|   ok: test_an_hx_run_that_never_stays_up_is_a_recorded_error_after_three_restarts
+|   ok: test_install_clones_the_pinned_commit_and_refuses_any_other
+|   ok: test_results_carry_counts_models_logs_and_the_install_record
+|   ok: test_the_brief_is_filed_with_hx_prd_and_run_watch_starts_with_default_config
+|   ok: test_the_environment_is_scrubbed_of_the_hosts_fleet_and_api_keys
+|   ok: test_the_fake_hx_board_writes_are_atomic
+| Traceback (most recent call last):
+|   File "C:\hx-1281\src\test\test_bench_hx.py", line 353, in <module>
+|     try: fn(); print(f"  ok: {name}")
+|          ~~^^
+|   File "C:\hx-1281\src\test\test_bench_hx.py", line 254, in test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_forwarder
+|     assert p.wait(timeout=20) == 0, "the forwarder ends with hx run"
+|            ~~~~~~^^^^^^^^^^^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\subprocess.py", line 1280, in wait
+|     return self._wait(timeout=timeout)
+|            ~~~~~~~~~~^^^^^^^^^^^^^^^^^
+|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\subprocess.py", line 1609, in _wait
+|     raise TimeoutExpired(self.args, timeout)
+| subprocess.TimeoutExpired: Command '['C:\\hx-1281\\venv\\Scripts\\python3.exe', '-c', "import os, signal, subprocess, sys, threading, time\nW = sys.platform == 'win32'\nif W:\n    import ctypes\n    from ctypes import wintypes as wt\n    k = ctypes.WinDLL('kernel32', use_last_error=True)\n    class IO(ctypes.Structure): _fields_ = [(n, ctypes.c_uint64) for n in 'abcdef']\n    class BASIC(ctypes.Structure): _fields_ = [('a', ctypes.c_int64), ('b', ctypes.c_int64), ('LimitFlags', wt.DWORD), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t), ('e', wt.DWORD), ('f', ctypes.c_size_t), ('g', wt.DWORD), ('h', wt.DWORD)]\n    class EXT(ctypes.Structure): _fields_ = [('Basic', BASIC), ('Io', IO), ('a', ctypes.c_size_t), ('b', ctypes.c_size_t), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t)]\n    k.CreateJobObjectW.restype = wt.HANDLE\n    k.GetCurrentProcess.restype = wt.HANDLE\n    k.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]\n    k.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]\n    job = k.CreateJobObjectW(None, None)\n    ext = EXT(); ext.Basic.LimitFlags = 0x2000\n    if job and k.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)):\n        k.AssignProcessToJobObject(job, k.GetCurrentProcess())\nstopfile = sys.argv[1]\np = subprocess.Popen(sys.argv[2:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if W else 0)\nSTOP = signal.CTRL_BREAK_EVENT if W else signal.SIGINT\ndef fwd(*_): p.send_signal(STOP)\ndef term(*_):\n    fwd(); threading.Timer(7.0, fwd).start()\nsignal.signal(signal.SIGINT, fwd); signal.signal(signal.SIGTERM, term)\nif W: signal.signal(signal.SIGBREAK, fwd)\nstopped = False\nwhile p.poll() is None:\n    if not stopped and os.path.exists(stopfile):\n        stopped = True; term()\n    time.sleep(0.05)\nsys.exit(p.returncode)\n", 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpexolx63o\\hx-run-1.stop', 'C:\\hx-1281\\venv\\Scripts\\python3.exe', '-c', "import signal, sys, time\ndef on(*_):\n    open('C:\\\\hx-1281\\\\tmp\\\\tmp.RY5qjuhmYb\\\\test_bench_hx.py\\\\tmp\\\\tmpexolx63o\\\\sigint.log', 'a').write('stop\\n'); sys.exit(0)\nsignal.signal(signal.SIGINT, on)\nif hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, on)\nopen('C:\\\\hx-1281\\\\tmp\\\\tmp.RY5qjuhmYb\\\\test_bench_hx.py\\\\tmp\\\\tmpexolx63o\\\\up', 'w').write('up'); time.sleep(60)\n"]' timed out after 20 seconds
+| == test_bench_long.py ==
+|   ok: test_a_reference_that_times_out_is_a_fuzz_error_not_agreement
+|   ok: test_gh_seed_commits_the_existing_code_beside_the_brief_and_only_the_brief_without_one
+|   ok: test_the_fuzz_finds_nothing_on_the_reference_and_finds_a_planted_bug
+|   ok: test_the_hidden_tests_pass_on_the_reference_and_fail_on_the_seed_for_the_new_commands
+|   ok: test_the_reference_is_the_seed_plus_the_seven_commands
+|   ok: test_the_registry_knows_the_long_fixture_and_its_seed
+|   ok: test_the_seed_is_an_existing_repo_of_a_few_thousand_lines_with_passing_tests
+|   ok: test_the_shape_is_seven_independent_issues_on_one_module_and_the_brief_has_a_section_each
+| ── all pass
+| == test_pipe_closed.py ==
+|   skip: no /proc
+|   ok: test_a_detached_child_does_not_hold_a_pipe_safe_exec_reader_open
+|   skip: no /dev/full
+|   ok: test_a_full_disk_on_stdout_is_one_stderr_line_and_exit_1
+|   ok: test_a_hand_written_usage_error_with_stderr_closed_or_full_still_exits_2
+|   ok: test_a_successful_run_with_stderr_closed_still_exits_0
+|   ok: test_a_usage_error_with_stderr_closed_still_exits_2
+|   ok: test_bench_dry_run_into_a_closed_pipe_is_quiet
+|   ok: test_closed_stdout_is_quiet_for_stats_tier_and_forecast
+|   skip: no /proc
+|   ok: test_detach_launch_child_has_devnull_stdin_the_log_and_no_other_fds
+|   ok: test_diagnostics_and_usage_are_dropped_not_sent_to_stdout_when_stderr_is_closed
+|   ok: test_forecast_text_and_json_into_a_closed_pipe_are_quiet
+|   ok: test_harness_help_with_a_closed_stdout_or_pipe_is_quiet_and_exits_0
+|   ok: test_harness_version_into_an_early_exit_reader_exits_0
+|   ok: test_help_into_a_closed_pipe_is_quiet_and_exits_0
+|   ok: test_help_still_prints_and_a_usage_error_still_exits_2
+|   ok: test_help_with_a_closed_stdout_prints_nothing_on_stderr
+|   ok: test_no_subprocess_here_starts_a_bare_bash
+|   skip: no /proc
+|   ok: test_pipe_safe_exec_leaves_the_subcommand_only_the_relay_on_fd_1
+|   FAIL: test_read_only_commands_exit_0_into_a_closed_pipe — (['doctor'], 1, '')
+|   ok: test_tier_decide_and_thresholds_into_a_closed_pipe_are_quiet
+|   ok: test_uninstall_force_into_a_closed_pipe_still_removes_everything
+|   FAIL: test_update_rollback_into_a_closed_pipe_flips_and_redeploys — CompletedProcess(args=['C:\\Program Files\\Git\\usr\\bin\\bash.EXE', 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_pipe_closed.py\\tmp\\tmprsxgko0n\\host\\releases\\v0.2.0\\bin\\harness', 'update', '--rollback'], returncode=2, stdout='', stderr='harness update: no previous release to roll back to; engine unchanged at v0.2.0\n')
+|   ok: test_windows_einval_on_a_closed_pipe_is_a_closed_pipe_not_a_write_failure
+| ── 2 FAILED
+| == test_review_findings.py ==
+| test_at_most_one_issue_for_many_findings
+|   ok: K=1: the plan holds one issue body or none, never a list
+|   ok: K=5: the plan holds one issue body or none, never a list
+|   ok: K=9: the plan holds one issue body or none, never a list
+|   ok: K=25: the plan holds one issue body or none, never a list
+|   ok: K=60: the plan holds one issue body or none, never a list
+| test_big_round_shortens_fields_before_dropping_a_finding
+|   ok: 12 long findings: every checkbox kept, body under the limit
+| test_blocking_plus_non_blocking_over_limits_goes_in_one_issue
+|   ok: blocking and over-limit non-blocking share the one issue
+| test_body_size_is_capped
+|   ok: a huge round still files a body GitHub accepts, trailer intact
+| test_bom_accepted_on_stdin_and_input_alike
+|   ok: a UTF-8 BOM is accepted from stdin exactly as from --input
+| test_cli_file_makes_exactly_one_gh_issue_create
+|   ok: K=7: exactly one gh issue create
+|   ok: the issue carries the ready label
+|   ok: the URL gh printed is in the output
+|   ok: the body gh got is the plan's body
+|   ok: non-blocking below the limits: gh is never called
+|   ok: K=0: gh is never called
+|   ok: a failing gh: exit 3 naming gh's message
+| test_cli_plan_json_and_errors
+|   ok: plan prints the JSON plan on stdout, exit 0
+|   ok: a {findings: [...]} object is accepted
+|   ok: empty stdin is K=0
+|   ok: bad JSON: one line on stderr, exit 2
+|   ok: an object without findings: exit 2
+|   ok: a non-object finding: exit 2
+|   ok: --prd 0: exit 2
+|   ok: a missing --input file: exit 2, no traceback
+|   ok: --input FILE reads the findings from a file
+| test_create_resolves_gh_through_portable_resolve_argv
+|   ok: the URL the resolved gh printed comes back
+|   ok: gh issue create went through resolve_argv
+| test_empty_files_list
+|   ok: an empty files list files with a 'none named' Scope and no empty ()
+|   ok: and the trailer is intact
+|   ok: files and tests null: both 'none named'
+| test_empty_label_is_exit_2
+|   ok: --label '': exit 2 naming the flag, gh never called
+|   ok: --label '  ': exit 2 naming the flag, gh never called
+| test_files_and_tests_are_a_deduplicated_union
+|   ok: ## Scope is the union, once each, in order
+| test_invalid_utf8_findings_are_one_line_exit_2
+|   ok: invalid UTF-8 in --input: exit 2, one line, no traceback
+|   ok: invalid UTF-8 on stdin (plan): exit 2, no surrogates in the plan
+|   ok: invalid UTF-8 on stdin (file): exit 2, gh never called
+| test_k0_files_nothing
+|   ok: K=0: no issue, no notes
+| test_k5_mixed_files_one_issue_with_every_blocking_checkbox
+|   ok: K=6 mixed: one issue
+|   ok: every blocking finding is a checkbox
+|   ok: only the blocking ones are checkboxes while the non-blocking fit the direct limits
+|   ok: the within-limit non-blocking findings are notes
+|   ok: counts say 4 in the issue, 2 in notes
+|   ok: the body ends with Blocked by None / Parent / Part of and has a ## Scope
+| test_limits_come_from_tier_toml
+|   ok: a lowered max_criteria files the issue
+|   ok: a raised max_criteria keeps them notes
+| test_missing_or_odd_severity_is_blocking
+|   ok: severity None defaults to blocking
+|   ok: severity '' defaults to blocking
+|   ok: severity '  ' defaults to blocking
+|   ok: severity 'BLOCKER' defaults to blocking
+|   ok: severity 3 defaults to blocking
+|   ok: severity 'Blocking' defaults to blocking
+|   ok: severity 'Non-Blocking' reads as non-blocking
+|   ok: severity 'non_blocking' reads as non-blocking
+|   ok: severity 'NON BLOCKING' reads as non-blocking
+|   ok: severity 'nonblocking' reads as non-blocking
+| test_non_blocking_only_below_limits_files_no_issue
+|   ok: non-blocking only, exactly at max_criteria: no issue
+|   ok: every one of them is in the notes
+|   ok: a note keeps the repro and actual
+| test_non_blocking_over_each_limit_files_one_issue
+|   ok: one over max_criteria: one issue
+|   ok: one over max_files: one issue
+|   ok: exactly max_files: still notes
+|   ok: two subsystems over max_subsystems=1: one issue
+|   ok: over max_changed_lines: one issue
+|   ok: exactly max_changed_lines: notes
+|   ok: over the limits they all go in the one issue, none in notes
+| test_security_style_finding_carries_detail
+|   ok: detail carries a security finding's trace and remediation
+| test_tier_toml_error_is_one_line
+|   ok: a bad tier.toml: exit 2 naming the key
+| test_title_names_the_first_blocking_finding
+|   ok: the title leads with a blocking finding
+|   ok: a long title is cut
+| test_title_with_newlines_and_unicode_stays_one_checkbox_line
+|   ok: newline, U+2028 and form feed in a title fold to spaces
+|   ok: no separator or control character reaches the body
+|   ok: a multi-line repro is indented under its checkbox
+|   ok: and does not start a second checkbox
+|   ok: a repro line that looks like a checkbox is indented, not a second box
+| -- all pass
+| == test_bench_medium_fuzz.py ==
+|   ok: test_a_bug_in_one_place_is_one_class_and_two_bugs_are_two
+|   ok: test_a_changed_generator_is_refused
+|   ok: test_a_command_that_hangs_or_is_missing_is_a_divergence_not_a_crash
+|   ok: test_a_divergence_example_names_the_case_the_input_and_both_answers
+|   ok: test_a_reference_that_times_out_or_is_missing_is_a_fuzz_error_not_agreement
+|   ok: test_bench_fuzz_delegates_for_the_medium_fixture
+|     a half penny rounds down                     9 divergences, 3 classes in 60 cases, e.g. stockroom invoice So-00042
+|     the volume discount starts a unit late       5 divergences, 1 classes in 60 cases, e.g. stockroom report --format json
+|     a refused request exits 2                   10 divergences, 2 classes in 60 cases, e.g. stockroom ship 2024-04-10 AB-1000 20
+|   ok: test_each_injected_bug_is_caught
+|   ok: test_examples_prefer_one_per_kind_then_fill_in_case_order
+|   ok: test_features_name_what_is_odd_about_a_case
+|   ok: test_the_cases_keep_clear_of_what_the_brief_leaves_open
+|   ok: test_the_cases_reach_every_rounding_the_brief_names
+|   ok: test_the_cases_that_pin_a_line_name_it_in_the_reference
+|   ok: test_the_command_line
+|   ok: test_the_generator_is_blind_and_says_so
+|   ok: test_the_generator_is_frozen
+|     the order discount starts a penny late       3 of 14 picked cases diverge
+|     fulfil ignores later movements               6 of 20 picked cases diverge
+|     a leftover penny goes to the later line      4 of 30 picked cases diverge
+|   ok: test_the_narrow_bugs_are_caught_on_the_cases_that_can_show_them
+|   ok: test_the_plan_has_the_mix_and_the_shapes_the_brief_names
+|   ok: test_the_prng_is_the_pennywise_one
+|   ok: test_the_reference_has_no_divergences_against_itself
+|   ok: test_the_run_is_deterministic
+|   ok: test_the_time_cap_stops_starting_new_cases
+|   ok: test_what_counts_leaves_room_where_the_brief_does
+| ── all pass
+| == test_bench_large_fuzz.py ==
+|   ok: test_a_changed_generator_is_refused
+|   ok: test_a_command_that_hangs_or_is_missing_is_a_divergence_not_a_crash
+|   ok: test_a_divergence_example_names_the_case_the_input_and_both_answers
+|   ok: test_a_reference_that_times_out_or_is_missing_is_a_fuzz_error_not_agreement
+|   ok: test_a_server_that_never_announces_is_a_divergence_not_a_hang
+|   ok: test_bench_fuzz_delegates_for_the_large_fixture
+|     post-change rounding never done (half up)    6 divergences in 150 cases, e.g. tallybook --today 2024-06-15 calc money scale 2.17 EUR 1/2
+|     month end clamped one day short              2 divergences in 150 cases, e.g. POST /recurring/materialize
+|     validation errors still answer 400          19 divergences in 150 cases, e.g. GET /reports/trial-balance?as_of=x
+|     the lock does not cover its own day          9 divergences in 150 cases, e.g. POST /transactions
+|   ok: test_each_injected_bug_is_caught
+|   ok: test_examples_prefer_one_per_kind_then_fill_in_case_order
+|   ok: test_the_cases_cover_the_shapes_the_issue_names
+|   ok: test_the_command_line
+|   ok: test_the_generator_is_blind_and_says_so
+|   ok: test_the_generator_is_frozen
+|   ok: test_the_http_client_reads_what_a_server_answers
+|   ok: test_the_plan_has_the_mix_the_issue_names
+|   ok: test_the_prng_is_the_pennywise_one
+|   ok: test_the_reference_has_no_divergences_against_itself
+|   ok: test_the_time_cap_stops_starting_new_cases
+|   ok: test_what_counts_leaves_room_where_the_brief_does
+| ── all pass
+| == run.sh: 6/9 test files passed ==
+| FAILED: test_bench_harness.py
+| FAILED: test_bench_hx.py
+| FAILED: test_pipe_closed.py
+######## end of run.sh output
+== run.sh: 6/9 test files passed ==
+FAILED: test_bench_harness.py
+FAILED: test_bench_hx.py
+FAILED: test_pipe_closed.py
+SUITE-RESULT 3 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1281
+credentials: GH_TOKEN written nowhere new
+[04:29:55] cleanup: winsma clean (no hx-1281, lock released, no run task or process)
+[04:29:55] run: OK
