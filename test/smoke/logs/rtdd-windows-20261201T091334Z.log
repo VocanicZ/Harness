@@ -1,0 +1,235 @@
+[09:13:34] run: #1281 on winsma, mode suite: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_harness.py test_bench_hx.py"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[09:13:48] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 292s old, held 295s; queue position 3 of 3; waiting 300s
+[09:19:02] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 5s old, held 608s; queue position 3 of 3; waiting 300s
+[09:24:16] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 18s old, held 922s; queue position 3 of 3; waiting 300s
+[09:29:31] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 33s old, held 1237s; queue position 3 of 3; waiting 300s
+[09:34:45] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 46s old, held 1551s; queue position 3 of 3; waiting 300s
+[09:39:58] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 59s old, held 1864s; queue position 3 of 3; waiting 300s
+[09:45:16] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 75s old, held 2181s; queue position 3 of 3; waiting 300s
+[09:50:30] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 90s old, held 2496s; queue position 3 of 3; waiting 300s
+[09:55:47] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 106s old, held 2813s; queue position 3 of 3; waiting 300s
+[10:01:00] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 120s old, held 3127s; queue position 3 of 3; waiting 300s
+[10:06:14] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 133s old, held 3440s; queue position 3 of 3; waiting 300s
+[10:11:29] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 146s old, held 3754s; queue position 3 of 3; waiting 300s
+[10:16:43] lock: held by #1283 (hzhn-harness-i1283), heartbeat 55s old, held 59s; queue position 2 of 3; waiting 300s
+[10:21:55] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 30s old, held 33s; queue position 1 of 2; waiting 300s
+[10:27:10] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 44s old, held 347s; queue position 1 of 2; waiting 300s
+[10:32:23] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 57s old, held 661s; queue position 1 of 2; waiting 300s
+[10:37:35] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 69s old, held 973s; queue position 1 of 2; waiting 300s
+[10:42:48] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 81s old, held 1285s; queue position 1 of 2; waiting 300s
+[10:48:00] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 93s old, held 1598s; queue position 1 of 2; waiting 300s
+[10:53:12] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 104s old, held 1909s; queue position 1 of 2; waiting 300s
+[10:58:24] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 115s old, held 2222s; queue position 1 of 2; waiting 300s
+[11:03:35] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 127s old, held 2533s; queue position 1 of 2; waiting 300s
+[11:08:47] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 139s old, held 2845s; queue position 1 of 2; waiting 300s
+[11:13:56] lock: hx-lock taken by #1281 (hzhn-harness-i1281)
+[11:14:06] guard: before recorded
+[11:14:29] credentials: before scan recorded
+[11:14:29] exec: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_harness.py test_bench_hx.py"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[11:14:31] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1281/home | USERPROFILE=C:\hx-1281\home | TMPDIR=C:/hx-1281/tmp
+[11:14:31] == clone issue/1281
+[11:14:56] src at c550617
+[11:14:56] == venv
+[11:15:21] jq = /c/hx-1281/jqbin/jq: jq-1.8.1
+[11:15:23] python3 = /c/hx-1281/venv/Scripts/python3: Python 3.13.5
+[11:15:23] ######## test/run.sh (per-test cap 600s)
+[11:25:33] run.sh finished rc=0 after 610s
+######## full run.sh output
+| == test_bench_harness.py ==
+|   ok: test_a_capped_run_stops_only_the_fleet_it_started
+|   ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
+|   ok: test_a_finished_run_stops_only_the_fleet_it_started
+|   ok: test_a_fleet_that_died_is_restarted_with_recover
+|   ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
+|   ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
+|   ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
+|   ok: test_a_front_door_that_stops_early_gets_the_scripted_reply
+|   ok: test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows
+|   ok: test_claude_config_and_front_restarts_read_the_stream_defensively
+|   ok: test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise
+|   ok: test_isolation_problems_name_any_plugin_and_mcp_servers_and_leave_builtins_and_skills_alone
+|   ok: test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped
+|   ok: test_one_worker_is_the_default_and_harness_3_defaults_to_three
+|   ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
+|   ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
+|   ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
+|   ok: test_session_prefix_is_per_run_and_the_env_scrub_units
+|   ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+|   ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
+|   ok: test_the_fake_harness_board_writes_are_atomic
+|   ok: test_the_front_door_and_the_fleet_run_on_an_isolated_config_with_only_the_engines_skills_and_no_plugins
+|   ok: test_the_headline_harness_arm_keeps_the_engines_defaults
+|   ok: test_the_isolated_config_is_recorded_on_the_host_account_and_settled_before_it_is_deleted
+|   ok: test_the_isolated_config_links_only_the_login_and_installs_the_engines_skills
+|   ok: test_the_matched_arm_records_a_real_skip_reason_when_the_guard_refuses
+|   ok: test_the_matched_arm_runs_every_role_on_opus_at_plains_effort
+|   ok: test_the_matched_arm_takes_model_and_effort_overrides
+|   ok: test_the_run_fleet_is_isolated_from_the_hosts
+|   ok: test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling
+| ── all pass
+| == test_bench_hx.py ==
+|   ok: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran
+|   ok: test_a_failed_hx_init_is_a_recorded_error_and_nothing_runs
+|   ok: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else
+|   ok: test_an_hx_run_that_exits_before_the_prd_closes_is_started_again
+|   ok: test_an_hx_run_that_never_stays_up_is_a_recorded_error_after_three_restarts
+|   ok: test_install_clones_the_pinned_commit_and_refuses_any_other
+|   ok: test_results_carry_counts_models_logs_and_the_install_record
+|   ok: test_the_brief_is_filed_with_hx_prd_and_run_watch_starts_with_default_config
+|   ok: test_the_environment_is_scrubbed_of_the_hosts_fleet_and_api_keys
+|   ok: test_the_fake_hx_board_writes_are_atomic
+|   ok: test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_forwarder
+|   ok: test_the_real_pin_is_a_full_commit_sha_and_the_arm_is_loadable_by_the_runner
+|   ok: test_the_runner_stops_a_process_through_its_own_stop_channel_at_a_cap_when_it_has_one
+| ── all pass
+| == run.sh: 2/2 test files passed ==
+######## end of run.sh output
+== run.sh: 2/2 test files passed ==
+SUITE-RESULT 0 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1281
+credentials: GH_TOKEN written nowhere new
+[11:26:52] cleanup: winsma clean (no hx-1281, lock released, no run task or process)
+[11:26:52] run: OK
