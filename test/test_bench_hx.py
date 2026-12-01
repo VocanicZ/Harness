@@ -233,6 +233,48 @@ def test_a_failed_hx_init_is_a_recorded_error_and_nothing_runs(a):
     assert a.calls("prd") == [] and a.calls("run") == [] and r["repo_deleted"] is True
 
 
+def test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_forwarder():   # #1281
+    """Native Windows without a console (sshd): CTRL_BREAK never reaches the forwarder and Popen.terminate() skips its SIGTERM
+    handler, so the arm's graceful stop is a file the forwarder watches; `hx run` gets exactly one stop and exits."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        log, stopfile = os.path.join(d, "sigint.log"), os.path.join(d, "hx-run-1.stop")
+        child = ("import signal, sys, time\n"
+                 "def on(*_):\n    open(%r, 'a').write('stop\\n'); sys.exit(0)\n"
+                 "signal.signal(signal.SIGINT, on)\n"
+                 "if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, on)\n"
+                 "open(%r, 'w').write('up'); time.sleep(60)\n") % (log, os.path.join(d, "up"))
+        p = subprocess.Popen([sys.executable, "-c", hx_arm.FORWARDER, stopfile, sys.executable, "-c", child], **hx_arm.SPAWN_FLAGS)
+        try:
+            for _ in range(200):
+                if os.path.exists(os.path.join(d, "up")): break
+                time.sleep(0.05)
+            assert os.path.exists(os.path.join(d, "up")) and p.poll() is None
+            open(stopfile, "w").close()
+            assert p.wait(timeout=20) == 0, "the forwarder ends with hx run"
+        finally:
+            if p.poll() is None: p.kill()
+        assert open(log).read() == "stop\n", "hx run got exactly one graceful stop"
+
+
+def test_the_runner_stops_a_process_through_its_own_stop_channel_at_a_cap_when_it_has_one():   # #1281
+    import threading
+    ctx = tb.bench_run.Ctx.__new__(tb.bench_run.Ctx)
+    ctx._lock, ctx._procs = threading.Lock(), []
+    calls = []
+    class P:
+        def __init__(self, hook): self.rc = None; self.graceful_stop = hook
+        def poll(self): return self.rc
+        def terminate(self): calls.append("terminate")
+        def wait(self, timeout=None): self.rc = 0
+        def kill(self): calls.append("kill")
+    gentle, plain = P(lambda: calls.append("stop file")), P(None)
+    del plain.graceful_stop
+    ctx._procs = [gentle, plain]
+    ctx.terminate(1.0)
+    assert calls == ["stop file", "terminate"], calls
+
+
 def test_install_clones_the_pinned_commit_and_refuses_any_other():
     d = tempfile.mkdtemp(prefix="hx-pin-")
     was = hx_arm.HX_REPO, hx_arm.HX_COMMIT

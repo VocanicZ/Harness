@@ -503,7 +503,14 @@ class Ctx:
             procs = list(self._procs)
         for p in procs:
             if p.poll() is None:
-                p.terminate()
+                stop = getattr(p, "graceful_stop", None)   # #1281: native Windows has no SIGTERM to catch: the arm's own stop channel
+                if stop:
+                    try:
+                        stop()
+                    except OSError:
+                        p.terminate()
+                else:
+                    p.terminate()
         end = time.time() + grace
         for p in procs:
             try:
