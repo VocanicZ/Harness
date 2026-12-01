@@ -156,6 +156,7 @@ gate_base(){
 # The JSON read: each file of rounds 1 and 2, once, in order.
 read -r -d '' GATE_PY <<'PY'
 import json, sys
+sys.stdout.reconfigure(newline="\n")  # native Windows python writes "\r\n" (#1278); lib.sh does the same
 seen = set()
 for r in json.load(sys.stdin)["rounds"]:
     if r.get("round") in (1, 2):
@@ -172,8 +173,15 @@ gate_select(){ local out f files
   sel=()
   files="$(python3 -I -c "$GATE_PY" <<<"$out")" || { echo "harness release: cannot read rtdd's JSON" >&2; return 1; }
   while IFS= read -r f; do
-    f="${f#test/}"
-    [[ "$f" =~ ^test_[^/]+\.(sh|py)$ && -f "$tmp/gate/test/$f" ]] && sel+=("$f")
+    f="${f%"${f##*[!$'\r']}"}"   # every trailing CR (#1278): a python that writes CRLF, even doubled; the "$" of the regex below must see the bare name
+    [[ -n "$f" ]] || continue
+    n="${f#test/}"
+    if [[ "$n" =~ ^test_[^/]+\.(sh|py)$ && -f "$tmp/gate/test/$n" ]]; then sel+=("$n")
+    # Fail closed (#1278): a name that exists in the <rev> tree and looks like test/test_*.sh|py but was not taken in is a parse or
+    # spelling bug, never a helper or a smoke. Dropping it would shrink the gate to the guard set and tag a red tree.
+    elif [[ "$f" != /* && "$f" =~ (^|/)test/test_[^/]+\.(sh|py)$ && -f "$tmp/sel/$f" ]]; then
+      echo "harness release: rtdd named the test file '$f' and the gate cannot map it to a test/run.sh name" >&2; return 1
+    fi
   done <<<"$files"
   return 0; }
 
