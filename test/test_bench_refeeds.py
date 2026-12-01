@@ -17,7 +17,7 @@ def load(name, rel):
 
 
 armlib, st, aggregate = load("armlib", "bench/armlib.py"), load("stats", "scripts/stats.py"), load("aggregate", "bench/aggregate.py")
-BASELINE = os.path.join(ROOT, "bench", "results", "run-20261106", "harness.logs", "transcripts")
+BASELINE = os.path.join(ROOT, "bench", "archive", "results", "run-20261106", "harness.logs", "transcripts")
 
 
 def feed(text, meta=True):
