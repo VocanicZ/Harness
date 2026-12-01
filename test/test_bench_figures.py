@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_bench_figures.py — #384 (PRD #345): bench/figures.py generates the README Benchmark table (4 columns, #1194),
-bench/RESULTS.md (the full log) and the figure from bench/results/. Covered: sample results JSON give the table and an SVG; running twice
+bench/archive/RESULTS.md (the full log) and the figure from bench/results/. Covered: sample results JSON give the table and an SVG; running twice
 gives identical bytes; missing optional data (null splits, no SonarQube, an ungraded run, absent optional
 arms) renders as n/a or "skipped: <reason>", never an error; the SonarQube and Coverage columns are always there; a skipped quality scan marks the run invalid;
 the README is rewritten only between its markers; --check flags stale files; the committed README and
@@ -285,7 +285,7 @@ try:
 
     # --check re-reads the config and the restarts from the committed logs (the front door's stream, run.log)
     d8 = tempfile.mkdtemp(dir=tmp)
-    src = os.path.join(ROOT, "bench", "results", "run-20261106")
+    src = os.path.join(ROOT, "bench", "archive", "results", "run-20261106")
     rd8 = os.path.join(d8, "results", "r1")
     os.makedirs(os.path.join(rd8, "harness.logs"))
     for name in ("transcripts", "front-01.stream.jsonl", "run.log"):
@@ -510,7 +510,7 @@ try:
           "| Hx | — | — | skipped: no-information |" in sect and "explanation" not in sect, sect)
     check("README has no figure and no notes, and links the full log",
           "![" not in sect and "**Runs:**" not in sect and "**Ship rule:**" not in sect and "Claude config" not in sect
-          and sect.rstrip().endswith("Full results, ranges, per-run data and run settings: [bench/RESULTS.md](bench/RESULTS.md)"), sect)
+          and sect.rstrip().endswith("Full results, ranges, per-run data and run settings: [bench/archive/RESULTS.md](bench/archive/RESULTS.md)"), sect)
     check("README table is not a 19-column table", max(l.count("|") for l in sect.splitlines()) <= 6, sect)
     res15 = slurp(full(readme15), "r")
     check("RESULTS.md holds the full table, figure, notes and definitions",
@@ -564,7 +564,7 @@ try:
           seg[3] == 5000 and seg[3] <= figmod.metric(arms17["harness"], "wall_s")["max"] and seg[2] > 0, seg)
 
     # the committed numbers: the README cells agree with the committed run files, not with constants
-    cm = os.path.join(ROOT, "bench", "results", "run-20261115")
+    cm = os.path.join(ROOT, "bench", "archive", "results", "run-20261115")
     committed = slurp(os.path.join(ROOT, "README.md"), "r")
     def med(arm, key):
         return json.load(open(os.path.join(cm, arm + ".json")))["aggregate"]["metrics"][key]["median"]
@@ -573,7 +573,7 @@ try:
             "no edge-case bugs" if med(arm, "fuzz_classes") == 0 else "%d edge-case bug classes" % med(arm, "fuzz_classes"))
         row = [l for l in committed.splitlines() if l.startswith("| %s (n=" % label)][0]
         check("committed README %s quality cell is what its run files say (%s)" % (label, want), row.endswith("| " + want + " |"), row)
-    ones = figmod.load_run(os.path.join(ROOT, "bench", "results"), "run-20261115")[0]["harness"]
+    ones = figmod.load_run(os.path.join(ROOT, "bench", "archive", "results"), "run-20261115")[0]["harness"]
     seg = figmod.time_segments(ones)
     check("committed Harness (1 worker) bar is its 1h 24m wall time, with an outside-sessions segment",
           figmod.dur(seg[3]) == "1h 24m" and seg[3] == figmod.val(ones, "wall_s") and seg[2] > 0
