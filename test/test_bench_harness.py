@@ -622,7 +622,7 @@ def test_session_prefix_is_per_run_and_the_env_scrub_units():
                  "HARNESS_USAGE_CMD": "u", "HARNESS_MODEL_MANAGER": "m", "OTHER": "1"})
     assert env["HARNESS_POOL"] == "2" and env["HARNESS_USAGE_CMD"] == "u" and env["OTHER"] == "1"
     assert "STATE_DIR" not in env and "ANTHROPIC_API_KEY" not in env and "HARNESS_MODEL_MANAGER" not in env
-    assert env["PATH"].startswith("/e/bin" + os.pathsep)
+    assert env["PATH"].startswith(os.path.normpath("/e/bin") + os.pathsep)   # #1281: native spelling (backslashes on Windows)
 
 
 def test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows():   # #1281
@@ -699,6 +699,7 @@ def _board_put_is_atomic(script, label):
             try:
                 with open(p) as f: s = f.read()
                 json.loads(s)
+            except PermissionError: continue   # native Windows denies the open while the writer's rename is in flight: the reader tries again (#1281)
             except ValueError as e: bad.append(repr(s)); return
     ts = [threading.Thread(target=reader) for _ in range(3)]
     for t in ts: t.start()

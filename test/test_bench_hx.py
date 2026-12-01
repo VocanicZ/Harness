@@ -85,7 +85,7 @@ elif cmd == "run":
         put("prds.json", [{"number": 1, "state": "CLOSED"}])
         put("closed.json", [{"number": 1, "labels": [{"name": "prd"}]}, {"number": 2, "labels": []}, {"number": 3, "labels": []}])
         put("prs.json", [{"number": 4}, {"number": 5}])
-    time.sleep(120)
+    for _ in range(2400): time.sleep(0.05)   # short sleeps: on native Windows a Python handler for CTRL_BREAK runs only between them (#1281)
 '''
 
 
@@ -243,7 +243,7 @@ def test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_fo
                  "def on(*_):\n    open(%r, 'a').write('stop\\n'); sys.exit(0)\n"
                  "signal.signal(signal.SIGINT, on)\n"
                  "if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, on)\n"
-                 "open(%r, 'w').write('up'); time.sleep(60)\n") % (log, os.path.join(d, "up"))
+                 "open(%r, 'w').write('up')\nfor _ in range(1200): time.sleep(0.05)\n") % (log, os.path.join(d, "up"))
         p = subprocess.Popen([sys.executable, "-c", hx_arm.FORWARDER, stopfile, sys.executable, "-c", child], **hx_arm.SPAWN_FLAGS)
         try:
             for _ in range(200):
@@ -328,6 +328,7 @@ def _board_put_is_atomic(script, label):
             try:
                 with open(p) as f: s = f.read()
                 json.loads(s)
+            except PermissionError: continue   # native Windows denies the open while the writer's rename is in flight: the reader tries again (#1281)
             except ValueError as e: bad.append(repr(s)); return
     ts = [threading.Thread(target=reader) for _ in range(3)]
     for t in ts: t.start()
