@@ -217,7 +217,8 @@ assert_ok "…and resumed once none stands" wait_until 15 turn_is "$S" 2
 sess_kill "$S"
 
 echo "== 3c. lanes parked together are resumed staggered, not in the same tick =="
-export HARNESS_WAIT_STAGGER_S=6   # wide: a tick on a loaded host takes seconds, and the window must outlast both
+STAG=6; host_is_windows && STAG=60   # wide: a tick on a loaded host takes seconds (on Windows, tens of them), and the window must outlast both (#1280)
+export HARNESS_WAIT_STAGGER_S=$STAG   # wide: a tick on a loaded host takes seconds, and the window must outlast both
 SA=wpk-main-i33; SB=wpk-main-i34; : > "$LOG"
 lane i33 codex limit normal; FA="$FAKE_DIR"; WA="$WD"
 GOAL=ISSUE:33 launch_agent "$SA" "$WD" >/dev/null 2>&1 && rm -f "$WD/.claude/ralph-loop.local.md"
@@ -230,7 +231,7 @@ assert_no "the first lane to tick is resumed: its park is spent" test -e "$RUN_D
 assert_ok "…the second waits for its slot: its park stands" test -s "$RUN_DIR/$SB.wait"
 assert_ok "the first lane's resume is its second turn" wait_until 15 bash -c "[[ \$(wc -l < '$FA/calls.jsonl') -ge 2 ]]"
 assert_eq "$(wc -l < "$FB/calls.jsonl" | tr -d ' ')" "1" "…the second lane has had no model call"
-for (( i = 0; i < 40; i++ )); do tick "$SB"; [[ -e "$RUN_DIR/$SB.wait" ]] || break; sleep 0.5; done
+for (( i = 0; i < 40 + STAG * 2; i++ )); do tick "$SB"; [[ -e "$RUN_DIR/$SB.wait" ]] || break; sleep 0.5; done
 assert_no "after the stagger window the second is resumed too" test -e "$RUN_DIR/$SB.wait"
 assert_ok "…as its second turn" wait_until 15 bash -c "[[ \$(wc -l < '$FB/calls.jsonl') -ge 2 ]]"
 export HARNESS_WAIT_STAGGER_S=0
@@ -252,7 +253,7 @@ sess_kill "$S"
 echo "== 4. the goal-loop hooks let a waiting lane stop =="
 HOOKDIR="$RUN_DIR/hookwd"; mkdir -p "$HOOKDIR/.claude"
 printf -- '---\niteration: 1\nmax_iterations: 10\ncompletion_promise: "DONE"\nsession_id: abc\n---\nthe task\n' > "$HOOKDIR/.claude/ralph-loop.local.md"
-hook_out(){ printf '{"cwd":"%s","session_id":"abc","last_assistant_message":"still waiting"}' "$HOOKDIR" | HARNESS_WAIT_FILE="$1" python3 "$2" 2>/dev/null; }
+hook_out(){ printf '{"cwd":"%s","session_id":"abc","last_assistant_message":"still waiting"}' "$(native_path "$HOOKDIR")" | HARNESS_WAIT_FILE="$1" python3 "$2" 2>/dev/null; }
 W="$RUN_DIR/hook.wait"; rm -f "$W" "$W.msg"
 for h in "$ROOT/scripts/goal_loop.py" "$ROOT/plugins/codex/harness-ralph/hooks/stop-hook.py" "$ROOT/plugins/claude/harness-ralph/hooks/stop-hook.py"; do
   n="${h#$ROOT/}"

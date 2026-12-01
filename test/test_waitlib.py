@@ -107,6 +107,8 @@ open(os.path.join(tmp, "go"), "w").close()
 with ThreadPoolExecutor(8) as ex:
     res = list(ex.map(lambda _: wl("fire"), range(8)))
 check(sum(1 for r in res if r[0] == 0) == 1 and sum(1 for r in res if r[0] == 2) == 7, "one of eight concurrent fires wins, the others find no spec")
+if sum(1 for r in res if r[0] == 0) != 1:
+    print(f"  (rc/stderr of the eight: {[(r[0], r[2][-120:]) for r in res]})")
 
 print("== set: pid, path, regex ==")
 sleeper = Sleeper()
@@ -296,11 +298,14 @@ troot = os.path.join(tmp, "troot"); os.makedirs(troot)
 rwt = os.path.realpath(wt)
 ck = subprocess.run("printf %s " + repr(rwt) + " | cksum | cut -d' ' -f1", shell=True, capture_output=True, text=True).stdout.strip()
 lane_tmp = os.path.join(troot, "hzt-" + ck)
-claude_scratch = os.path.join(troot, f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in rwt))
+claude_scratch = os.path.join(troot, f"claude-{os.getuid() if hasattr(os, 'getuid') else ''}", "".join(c if c.isalnum() else "-" for c in rwt))
 durable = os.path.join(tmp, "durable"); os.makedirs(durable)
 rx = {"HARNESS_TMP_ROOT": troot, "TMPDIR": lane_tmp}
 open(GHLOG, "w").close()
+# (#1280: the Claude scratch dir is keyed by the uid, which Windows has none of: waitlib names no such path there, so there is none to refuse)
 for label, d in (("the lane TMPDIR", lane_tmp), ("the Claude scratch dir", claude_scratch), ("the worktree", os.path.join(wt, "job"))):
+    if label == "the Claude scratch dir" and not hasattr(os, "getuid"):
+        continue
     target = os.path.join(d, "drive.out.rc")
     rc, out, err = wl_lane("set", "--path", target, "--deadline-s", "64800", extra=rx)
     check(rc != 0 and not os.path.exists(SPEC) and gh_calls() == [], f"a parking --path under {label} is refused: no spec, no gh call")

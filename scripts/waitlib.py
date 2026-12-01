@@ -486,9 +486,19 @@ def cmd_fire(a):
             return 1
         reason = ev["reason"]
     taken = f"{path}.fired.{os.getpid()}"
-    try:
-        os.rename(path, taken)   # one winner: a second caller finds no spec
-    except OSError:
+    for _ in range(100):
+        try:
+            os.rename(path, taken)   # one winner: a second caller finds no spec
+            break
+        except PermissionError:
+            # #1280: Windows refuses the rename while another caller holds the spec open to read it, and every concurrent caller
+            # then gave up (no winner: the lane was never resumed). The spec is still there: try again; a missing one is the loss.
+            if not os.path.exists(path):
+                return 2
+            time.sleep(0.05)
+        except OSError:
+            return 2
+    else:
         return 2
     try:
         os.unlink(taken)
