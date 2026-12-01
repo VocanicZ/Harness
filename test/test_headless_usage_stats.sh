@@ -240,7 +240,7 @@ rm -rf "$(_usage_dir)"
 echo "== the lane runner records the account and when its rate-limit reading changed =="
 L="$RUN_DIR/lane-acct"; export FAKE_CLAUDE_DIR="$RUN_DIR/fake-acct"; mkdir -p "$FAKE_CLAUDE_DIR"; echo tool-use > "$FAKE_CLAUDE_DIR/plan"
 CLAUDE_CONFIG_DIR=/x/accounts/team/ HARNESS_LANE_DIR="$L" python3 "$ROOT/scripts/cli/claude_headless.py" run \
-  --cwd "$RUN_DIR" --bin "python3 $FIX/fake-claude" --session-id 11111111-2222-3333-4444-555555555555 --message hi \
+  --cwd "$RUN_DIR" --bin "python3 $(native_path "$FIX/fake-claude")" --session-id 11111111-2222-3333-4444-555555555555 --message hi \
   >"$RUN_DIR/acct-runner.out" 2>&1 & lpid=$!   # kept, and printed when an assertion below fails (it was thrown away, #1283)
 # (polled: `wait_until … test "$(…)" = 1` would read the field once, before waiting — a slow Windows host read it too early, #606)
 lane_is(){ [[ "$(python3 "$ROOT/scripts/cli/claude_headless.py" state --lane "$L" --field "$1" 2>/dev/null)" == "$2" ]]; }
