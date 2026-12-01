@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 1200
 # test_duplicate_workers.sh — #647: `harness start` / `start --recover` / fleet_roll / `harness status` decided "is this slot
 # running?" from the pid files ALONE, so a pid file that stopped naming its live worker (overwritten, cleared as stale from another
 # pid namespace, leaked by a test) made start launch a second worker beside the first — 24 orphan v0.5.0 workers ran for 40 h.

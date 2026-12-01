@@ -97,7 +97,10 @@ F4="$(fleet four)"; launch "$OLDREL" "$F4"; P4="$(wpid "$F4")"
 assert_ok "started on the old release's loop" grep -q '^loop v1 ' <<<"$(wlog "$F4")"
 out="$(roll "$NEWREL")"
 assert_no "the old-release worker is gone" alive "$P4"
-assert_ok "the new one runs the new release's loop" grep -q "^loop v2 of $NEWREL" <<<"$(wlog "$F4")"
+# the stand-in prints the ENGINE_DIR it was launched with, and on Windows pool.sh's lib.sh export_native_paths spells that C:/x while $NEWREL is /c/x:
+# compare the path after "of " as the same path in any spelling (#1279), never drop the check — it is what proves the worker runs the NEW release
+LOOP2="$(grep '^loop v2 of ' <<<"$(wlog "$F4")" | tail -1)"
+assert_ok "the new one runs the new release's loop, from engine-new" same_path "${LOOP2#loop v2 of }" "$NEWREL"
 kill "$(wpid "$F4")" 2>/dev/null
 
 echo "=== 4. lanes launched by the rolled engine use the lean-context flags ==="
@@ -145,15 +148,22 @@ assert_ok "a 5-field lane claim's process is untouched" alive "$LANE"
 kill "$CUR7" "$STR" "$LANE" 2>/dev/null
 
 echo "=== 7. #1105: a worker whose ENGINE_DIR is spelled the Windows way (W:/x for /x) is the same engine — the roll leaves it alone ==="
-# On Windows export_native_paths hands a worker ENGINE_DIR=C:/x while the roll's own realpath answers /c/x. A cygpath stub that maps W:/x -> /x
-# and HARNESS_PLATFORM=windows give a Linux host that two-spelling world; the stamp matches, so only the spelling could make the roll kill it.
-WB="$ROOT/winbin"; mkdir -p "$WB"
-printf '#!/usr/bin/env bash\n[[ "$1" == -[um] ]] && shift\nprintf "%%s\\n" "${1#W:}"\n' > "$WB/cygpath"; chmod +x "$WB/cygpath"
+# On Windows export_native_paths hands a worker ENGINE_DIR=C:/x while the roll's own realpath answers /c/x. On a Linux host a cygpath stub that maps
+# W:/x -> /x and HARNESS_PLATFORM=windows give that two-spelling world; the stamp matches, so only the spelling could make the roll kill it.
+# On a real Windows host (#1279) the stub would shadow the real cygpath for the roll's relaunch (win_bash_exe gets `/` from `cygpath -m /`), so there the
+# worker carries the real C:/ spelling and nothing is stubbed.
 WENG="$ROOT/engine-win"; mk_engine "$WENG" v1 git
 F8="$(fleet eight)"
-( ENGINE_DIR="W:$WENG" HARNESS_ENGINE_STAMP="$(engine_stamp "$WENG")" nohup sleep 600 >/dev/null 2>&1 9>&- & echo $! > "$F8/run/worker-1.pid" )
+WST="$(engine_stamp "$WENG")"   # computed HERE, not as a prefix assignment of the background launch: a $(…) there runs inside the forked child BEFORE it
+                                # execs nohup (about 150 spawns under Git Bash), so $! is still the test's own shell, whose ENGINE_DIR is not the override
+if real_windows_host; then WSPELL="$(cygpath -m "$WENG")"; WB=""; WPLAT=()
+else WSPELL="W:$WENG"; WPLAT=(HARNESS_PLATFORM=windows)
+  WB="$ROOT/winbin"; mkdir -p "$WB"
+  printf '#!/usr/bin/env bash\n[[ "$1" == -[um] ]] && shift\nprintf "%%s\\n" "${1#W:}"\n' > "$WB/cygpath"; chmod +x "$WB/cygpath"; fi
+( ENGINE_DIR="$WSPELL" HARNESS_ENGINE_STAMP="$WST" nohup sleep 600 >/dev/null 2>&1 9>&- & echo $! > "$F8/run/worker-1.pid" )
 sleep 0.2; WP="$(wpid "$F8")"
-out="$( unset_inherited_config; unset STATE_DIR; PATH="$WB:$PATH" HARNESS_PLATFORM=windows ENGINE_DIR="$WENG" HARNESS_HOME="$ROOT/host" bash "$WENG/scripts/fleet-migrate.sh" --all 2>&1 )"
+assert_eq "$(proc_env "$WP" ENGINE_DIR)" "$WSPELL" "the recorded pid carries the override spelling of ENGINE_DIR (the child had exec'd before the roll read it)"
+out="$( unset_inherited_config; unset STATE_DIR; PATH="${WB:+$WB:}$PATH" env ${WPLAT[@]+"${WPLAT[@]}"} ENGINE_DIR="$WENG" HARNESS_HOME="$ROOT/host" bash "$WENG/scripts/fleet-migrate.sh" --all 2>&1 )"
 assert_ok "the worker with the W:/ spelling of its engine was not rolled" alive "$WP"
 assert_eq "$(wpid "$F8")" "$WP" "...and its pid file still names it"
 kill "$WP" 2>/dev/null

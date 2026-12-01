@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 2600
 # test_hermetic_roll_1.sh — slice 1 of 6 of the generalised decoy of test_hermetic.sh (#608: split out of it, so each file finishes under the per-test
 # cap on Windows): a LIVE worker in a registered fleet must survive every test that updates, supervises or starts a fleet.# that updates, supervises, or starts a fleet — handed ONLY the fleet/poller/snapshot pins, which is all a
 # lane inherits of the real host. The decoy is the incident in miniature: a registered fleet whose worker
@@ -22,7 +23,7 @@ for t in ${mine[@]+"${mine[@]}"}; do
   env -u STATE_DIR -u HARNESS_SESSION -u HARNESS_ISSUE -u HARNESS_PRD -u HARNESS_KIND -u HARNESS_PREFIX -u TMUX -u TMUX_PANE \
       TMUX_TMPDIR="$(mktemp -d)" HARNESS_FLEETS_DIR="$LIVE_ROOT/fleets" HARNESS_POLLER_DIR="$LIVE_ROOT/poller" \
       HARNESS_SNAPSHOTS_DIR="$LIVE_ROOT/snapshots" bash "$HERE/$t" >/dev/null 2>&1
-  assert_ok "$t: the registered fleet's live worker is not killed" kill -0 "$DECOY_PID"
+  assert_ok "$t: the registered fleet's live worker is not killed" decoy_alive
   assert_eq "$(ls "$LIVE_ROOT/fleets")" "decoy.json" "$t: the fleet registry holds only its one original entry"
   assert_eq "$(ls "$LIVE_ROOT/decoy/proj/.harness/run")" "worker-1.pid" "$t: no worker / priority pid file was relaunched into the live fleet"
   assert_eq "$(find "$LIVE_ROOT/poller/registry" "$LIVE_ROOT/snapshots" -mindepth 1 | wc -l)" "0" "$t: nothing in the live poller registry or snapshots dir"
@@ -38,7 +39,7 @@ printf ': "${HARNESS_UNIT:=main}"\n' >> "$LIVE_ROOT/decoy/proj/.harness/config" 
 env -u HARNESS_SESSION -u HARNESS_ISSUE -u HARNESS_PRD -u HARNESS_KIND -u HARNESS_PREFIX -u TMUX -u TMUX_PANE \
     STATE_DIR="$LIVE_ROOT/decoy/proj/.harness" TMUX_TMPDIR="$(mktemp -d)" HARNESS_FLEETS_DIR="$LIVE_ROOT/fleets" \
     HARNESS_POLLER_DIR="$LIVE_ROOT/poller" HARNESS_SNAPSHOTS_DIR="$LIVE_ROOT/snapshots" bash "$HERE/test_fleet_migrate.sh" >/dev/null 2>&1
-assert_ok "test_fleet_migrate.sh run with a live fleet's STATE_DIR: that fleet's worker is not rolled" kill -0 "$DECOY_PID"
+assert_ok "test_fleet_migrate.sh run with a live fleet's STATE_DIR: that fleet's worker is not rolled" decoy_alive
 assert_eq "$(ls "$LIVE_ROOT/decoy/proj/.harness/run")" "worker-1.pid" "...and no pid file was relaunched into it"
 kill "$DECOY_PID" 2>/dev/null; wait "$DECOY_PID" 2>/dev/null
 

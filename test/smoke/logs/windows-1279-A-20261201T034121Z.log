@@ -1,0 +1,501 @@
+[03:41:21] run: #1279 on winsma, mode suite: export HX_BRANCH=issue/1279 HX_STRICT=1 HX_VERBOSE=1 HARNESS_TEST_TIMEOUT=3600 HX_TESTS="test_engine_roll.sh test_decoy_life.sh test_hermetic_engine_1.sh test_duplicate_workers.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+rc=0; : > "$HX_DIR/suite.out"
+for t in ${HX_TESTS:-}; do
+  ts=$SECONDS
+  ( cd src && bash test/run.sh "$t" ) </dev/null >> "$HX_DIR/suite.out" 2>&1; trc=$?
+  say "TIME $t $(( SECONDS - ts ))s rc=$trc"; (( trc == 0 )) || rc=1
+done
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[03:41:29] lock: held by #1281 (hzhn-harness-i1281), heartbeat 77s old, held 81s; queue position 1 of 1; waiting 300s
+[03:46:50] lock: held by #1281 (hzhn-harness-i1281), heartbeat 95s old, held 398s; queue position 1 of 2; waiting 300s
+[03:52:10] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 641s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[03:52:11] lock: held by #1281 (hzhn-harness-i1281), heartbeat 114s old, held 718s; queue position 1 of 2; waiting 300s
+[03:57:30] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 961s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[03:57:32] lock: held by #1281 (hzhn-harness-i1281), heartbeat 134s old, held 1039s; queue position 1 of 2; waiting 300s
+[04:02:42] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 1273s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:02:43] lock: held by #1281 (hzhn-harness-i1281), heartbeat 147s old, held 1352s; queue position 1 of 2; waiting 300s
+[04:07:54] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 1585s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:07:55] lock: held by #1281 (hzhn-harness-i1281), heartbeat 160s old, held 1665s; queue position 1 of 2; waiting 300s
+[04:13:12] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 1903s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:13:14] lock: held by #1281 (hzhn-harness-i1281), heartbeat 174s old, held 1980s; queue position 1 of 2; waiting 300s
+[04:18:32] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 2223s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:18:34] lock: held by #1281 (hzhn-harness-i1281), heartbeat 194s old, held 2301s; queue position 1 of 3; waiting 300s
+[04:23:49] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 2540s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:23:51] lock: held by #1281 (hzhn-harness-i1281), heartbeat 213s old, held 2620s; queue position 1 of 3; waiting 300s
+[04:29:03] lock: #1281 (hzhn-harness-i1281) has held hx-lock with its session idle for 2854s, past WS_IDLE_MAX 600s, and #1279 is first in the queue; releasing it
+[04:29:04] lock: held by #1281 (hzhn-harness-i1281), heartbeat 225s old, held 2933s; queue position 1 of 3; waiting 300s
+[04:34:13] lock: hx-lock taken by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix)
+[04:34:27] guard: before recorded
+[04:34:55] credentials: before scan recorded
+[04:34:55] exec: export HX_BRANCH=issue/1279 HX_STRICT=1 HX_VERBOSE=1 HARNESS_TEST_TIMEOUT=3600 HX_TESTS="test_engine_roll.sh test_decoy_life.sh test_hermetic_engine_1.sh test_duplicate_workers.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+rc=0; : > "$HX_DIR/suite.out"
+for t in ${HX_TESTS:-}; do
+  ts=$SECONDS
+  ( cd src && bash test/run.sh "$t" ) </dev/null >> "$HX_DIR/suite.out" 2>&1; trc=$?
+  say "TIME $t $(( SECONDS - ts ))s rc=$trc"; (( trc == 0 )) || rc=1
+done
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[04:34:57] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1279/home | USERPROFILE=C:\hx-1279\home | TMPDIR=C:/hx-1279/tmp
+[04:34:57] == clone issue/1279
+[04:35:21] src at bed53b3
+[04:35:21] == venv
+[04:35:46] jq = /c/hx-1279/jqbin/jq: jq-1.8.1
+[04:35:48] python3 = /c/hx-1279/venv/Scripts/python3: Python 3.13.5
+[04:35:48] ######## test/run.sh (per-test cap 3600s)
+[04:38:19] TIME test_engine_roll.sh 151s rc=0
+[04:38:30] TIME test_decoy_life.sh 11s rc=0
+[04:43:47] TIME test_hermetic_engine_1.sh 317s rc=0
+[04:51:41] TIME test_duplicate_workers.sh 474s rc=0
+[04:51:41] run.sh finished rc=0 after 953s
+######## full run.sh output
+| == test_engine_roll.sh ==
+| === 1. git-checkout engine fast-forwarded in place: the roll moves the worker onto the new loop ===
+|   ok: the worker started on loop v1
+|   ok: the pool launched it with a code stamp
+|   ok: no change on the engine: the roll leaves the worker alone
+|   ok: ...same pid
+|   ok: the old worker is gone
+|   ok: a new worker is up
+|   ok: ...and it runs loop v2, started by the roll with no manual step
+|   ok: a second roll changes nothing
+|   ok: ...the worker is still running
+|   ok: harness start ran once for the first launch and once for the roll
+| === 2. a worker that predates the stamp: rolled once on a git checkout, left alone on a release ===
+|   ok: git checkout: the unstamped worker is rolled (the one-time migration is the roll's own)
+|   ok: ...onto a stamped worker
+|   ok: release dir: an unstamped worker on this very release is left alone (its code cannot have changed)
+| === 3. a worker on an older release is rolled onto the new release's loop ===
+|   ok: started on the old release's loop
+|   ok: the old-release worker is gone
+|   ok: the new one runs the new release's loop, from engine-new
+| === 4. lanes launched by the rolled engine use the lean-context flags ===
+|   ok: the new engine's launch line has --setting-sources project,local
+|   ok: ...and no user MCP servers
+| === 5. harness update tells the operator to do nothing by hand ===
+|   ok: update.sh has no 'pause → stop → start --recover' instruction
+|   ok: ...nor says live workers keep the old logic
+| === 6. #643: a live legacy unit-claim worker that no pid file names is rolled, not ignored ===
+|   ok: the legacy worker was stopped
+|   ok: ...its claim file was removed
+|   ok: ...and the roll logged it
+|   ok: the current worker on the target engine was left alone
+| -- a legacy claim whose process cannot be verified is a WARN, never a kill
+|   ok: an unverifiable legacy process is still alive
+|   ok: ...its claim is kept
+|   ok: ...and a WARN says why
+| -- impl-/orch-/bug- lane claims and a current-engine worker are not legacy workers
+|   ok: a 5-field lane claim's process is untouched
+| === 7. #1105: a worker whose ENGINE_DIR is spelled the Windows way (W:/x for /x) is the same engine — the roll leaves it alone ===
+|   ok: the recorded pid carries the override spelling of ENGINE_DIR (the child had exec'd before the roll read it)
+|   ok: the worker with the W:/ spelling of its engine was not rolled
+|   ok: ...and its pid file still names it
+| ── 31/31 passed
+| == run.sh: 1/1 test files passed ==
+| == test_decoy_life.sh ==
+| === 1. the default life outlasts every Windows cap a guarded test can carry ===
+|   ok: the decoy lives longer than the longest harness-test-timeout-windows marker (14400 s)
+|   ok: a fresh decoy is alive
+|   ok: ...and its sleep is the full life
+| === 2. a decoy that is gone says why, with its age ===
+|   ok: a decoy whose sleep ran out: 'exited on its own after N s'
+|   ok: ...and it is a failure (rc 1)
+|   ok: a decoy that died early: 'killed after N s'
+|   ok: ...and it is a failure (rc 1)
+| ── 7/7 passed
+| == run.sh: 1/1 test files passed ==
+| == test_hermetic_engine_1.sh ==
+| -- slice 1 of 4: test_engine_roll.sh test_roll_down_fleet.sh test_supervise.sh test_update_release.sh
+|   ok: test_engine_roll.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_engine_roll.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_engine_roll.sh: never queries github.com (the releases API)
+|   ok: test_engine_roll.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_engine_roll.sh: writes no systemd unit under the inherited HOME
+|   ok: test_engine_roll.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_roll_down_fleet.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_roll_down_fleet.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_roll_down_fleet.sh: never queries github.com (the releases API)
+|   ok: test_roll_down_fleet.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_roll_down_fleet.sh: writes no systemd unit under the inherited HOME
+|   ok: test_roll_down_fleet.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_supervise.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_supervise.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_supervise.sh: never queries github.com (the releases API)
+|   ok: test_supervise.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_supervise.sh: writes no systemd unit under the inherited HOME
+|   ok: test_supervise.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_update_release.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_update_release.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_update_release.sh: never queries github.com (the releases API)
+|   ok: test_update_release.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_update_release.sh: writes no systemd unit under the inherited HOME
+|   ok: test_update_release.sh: links no skills into the inherited HOME's CLI dirs
+| ── 24/24 passed
+| == run.sh: 1/1 test files passed ==
+| == test_duplicate_workers.sh ==
+| === 1. start --recover with the pid files overwritten by a dead pid: one worker per slot ===
+|   ok: plain start launched worker-1 and the priority lane
+|   ok: ...two workers in the process table
+|     | ── recovery sweep (crash / new-machine) ──
+|     |   cleared stale pidfile priority.pid
+|     |   cleared stale pidfile worker-1.pid
+|     |   clearing stale claims (dead-pid worker claims):
+|     |   sweeping orphaned bug-fix worktrees:
+|     |   sweeping orphaned orch worktrees:
+|     |   sweeping gauntlet dirs of closed PRDs:
+|     |   freeing orphaned agent-working (dead-session issues):
+|     | ── recovery done (0 issue(s) freed) ──
+|     | Starting Harness delivery fleet — pool of 1 workers (one lane each) + 1 priority bug lane:
+|     | Launching 1 pool worker(s) (one lane each, poll=300s):
+|     | ACT roll: adopted untracked worker-1 worker pid 15536 into worker-1.pid (on the current engine)
+|     |   worker-1: already running (pid 15536)
+|     | Launching the priority bug lane (one lane, poll=60s):
+|     | ACT roll: adopted untracked priority worker pid 15876 into priority.pid (on the current engine)
+|     |   priority: already running (pid 15876)
+|     | 
+|     | Monitor:  harness/status.sh          Watch a unit: harness/attach.sh <unit> [issue]
+|     | Stop all: harness/stop.sh
+|   ok: still exactly two workers for this fleet after start --recover (POOL + the priority lane)
+|   ok: the live worker-1 is named by its pid file
+|   ok: the live priority lane is named by its pid file
+|   ok: the original worker-1 was adopted, not replaced
+|   ok: the choice is printed, with the pid
+|   ok: a plain start changes nothing
+| -- a worker on an older engine is stopped and replaced, not adopted
+|   ok: the old-engine worker was stopped
+|   ok: ...and a replacement is named by the pid file
+|   ok: ...one worker per slot again
+|   ok: ...and the stop is printed
+| === 2. an untracked worker holding a bug claim is not killed, and its slot gets no second worker ===
+|     | ── recovery sweep (crash / new-machine) ──
+|     |   clearing stale claims (dead-pid worker claims):
+|     |   sweeping orphaned bug-fix worktrees:
+|     |   sweeping orphaned orch worktrees:
+|     |   sweeping gauntlet dirs of closed PRDs:
+|     |   freeing orphaned agent-working (dead-session issues):
+|     | ── recovery done (0 issue(s) freed) ──
+|     | Starting Harness delivery fleet — pool of 1 workers (one lane each) + 1 priority bug lane:
+|     | Launching 1 pool worker(s) (one lane each, poll=300s):
+|     | WARN roll: untracked worker-1 worker pid 19273 holds a bug claim — not stopped
+|     | WARN roll: worker-1 NOT launched: live untracked worker pid 19273 holds a bug claim (a second worker would race it); it is rolled once the claim is released
+|     |   worker-1: NOT started — a live worker holding a bug claim is not in its pid file (see above)
+|     | Launching the priority bug lane (one lane, poll=60s):
+|     |   priority: started (pid 19935) — log C:/hx-1279/tmp/tmp.vVLX74B16u/test_duplicate_workers.sh/tmp/tmp.ZSJyLTqyh8/two/.harness/run/priority.log
+|     | 
+|     | Monitor:  harness/status.sh          Watch a unit: harness/attach.sh <unit> [issue]
+|     | Stop all: harness/stop.sh
+|   ok: the bug-claim holder is still alive
+|   ok: worker-1's slot got no second worker (the holder + the priority lane)
+|   ok: no pid file names a second worker-1
+|   ok: the refusal prints the offending pid
+|   ok: claim released: the holder is stopped by the next start
+|   ok: ...and a worker now owns the slot
+| === 3. fleet_roll reports and stops an untracked worker ===
+|   ok: setup: three workers (one extra)
+|   ok: dry run logs the untracked worker
+|   ok: ...and changes nothing
+|   ok: the roll stopped the untracked worker
+|   ok: ...and logged it
+|   ok: ...the tracked worker was left alone
+|   ok: ROLL_RESULT counts it as killed
+| -- a bug-claim holder is deferred
+|   ok: the holder is alive
+|   ok: ...and the roll says so
+|   ok: ROLL_RESULT counts it as deferred
+| === 4. status warns about duplicates; a healthy fleet, even mid-fork, shows no warning ===
+|   ok: healthy fleet: no warning
+|   ok: an untracked worker prints the duplicate-workers warning
+|   ok: ...listing its pid and slot
+|   ok: setup: the worker has a subshell fork in the process table
+|   ok: the fork is not a worker
+|   ok: a worker mid-fork shows no warning
+|   ok: ...and start launches no second one (the worker + the new priority lane)
+| === 5. a sibling fleet's worker, a grep and a subshell fork are never counted, adopted or killed ===
+|   ok: fleet six sees no workers of its own (a sibling's, a grep line and a sleep are not)
+|   ok: the sibling's worker survives fleet six's start
+|   ok: ...and is still the only one of fleet seven
+|   ok: fleet six launched its own worker and lane
+|   ok: a symlinked STATE_DIR is the same fleet (compared by realpath)
+| -- a worker in a slot the pool does not launch (worker-5 of POOL=1) is stopped, so the fleet stays within POOL + 1
+|   ok: the stray worker-5 was stopped
+|   ok: ...POOL + the priority lane remain
+| === 6. #1105: a worker whose STATE_DIR is spelled the Windows way (W:/x for /x) belongs to the same fleet ===
+|   ok: the worker with the W:/ spelling of its STATE_DIR is found in the process table
+| ── 43/43 passed
+| == run.sh: 1/1 test files passed ==
+######## end of run.sh output
+== run.sh: 1/1 test files passed ==
+== test_decoy_life.sh ==
+=== 1. the default life outlasts every Windows cap a guarded test can carry ===
+  ok: the decoy lives longer than the longest harness-test-timeout-windows marker (14400 s)
+  ok: a fresh decoy is alive
+  ok: ...and its sleep is the full life
+=== 2. a decoy that is gone says why, with its age ===
+  ok: a decoy whose sleep ran out: 'exited on its own after N s'
+  ok: ...and it is a failure (rc 1)
+  ok: a decoy that died early: 'killed after N s'
+  ok: ...and it is a failure (rc 1)
+── 7/7 passed
+== run.sh: 1/1 test files passed ==
+== test_hermetic_engine_1.sh ==
+-- slice 1 of 4: test_engine_roll.sh test_roll_down_fleet.sh test_supervise.sh test_update_release.sh
+  ok: test_engine_roll.sh passes on a host whose ~/.harness/engine is a release symlink
+  ok: test_engine_roll.sh: the host's ~/.harness is left exactly as it was
+  ok: test_engine_roll.sh: never queries github.com (the releases API)
+  ok: test_engine_roll.sh: never calls systemctl / loginctl off PATH (the user service manager)
+  ok: test_engine_roll.sh: writes no systemd unit under the inherited HOME
+  ok: test_engine_roll.sh: links no skills into the inherited HOME's CLI dirs
+  ok: test_roll_down_fleet.sh passes on a host whose ~/.harness/engine is a release symlink
+  ok: test_roll_down_fleet.sh: the host's ~/.harness is left exactly as it was
+  ok: test_roll_down_fleet.sh: never queries github.com (the releases API)
+  ok: test_roll_down_fleet.sh: never calls systemctl / loginctl off PATH (the user service manager)
+  ok: test_roll_down_fleet.sh: writes no systemd unit under the inherited HOME
+  ok: test_roll_down_fleet.sh: links no skills into the inherited HOME's CLI dirs
+  ok: test_supervise.sh passes on a host whose ~/.harness/engine is a release symlink
+  ok: test_supervise.sh: the host's ~/.harness is left exactly as it was
+  ok: test_supervise.sh: never queries github.com (the releases API)
+  ok: test_supervise.sh: never calls systemctl / loginctl off PATH (the user service manager)
+  ok: test_supervise.sh: writes no systemd unit under the inherited HOME
+  ok: test_supervise.sh: links no skills into the inherited HOME's CLI dirs
+  ok: test_update_release.sh passes on a host whose ~/.harness/engine is a release symlink
+  ok: test_update_release.sh: the host's ~/.harness is left exactly as it was
+  ok: test_update_release.sh: never queries github.com (the releases API)
+  ok: test_update_release.sh: never calls systemctl / loginctl off PATH (the user service manager)
+  ok: test_update_release.sh: writes no systemd unit under the inherited HOME
+  ok: test_update_release.sh: links no skills into the inherited HOME's CLI dirs
+── 24/24 passed
+== run.sh: 1/1 test files passed ==
+== test_duplicate_workers.sh ==
+=== 1. start --recover with the pid files overwritten by a dead pid: one worker per slot ===
+  ok: plain start launched worker-1 and the priority lane
+  ok: ...two workers in the process table
+    | ── recovery sweep (crash / new-machine) ──
+    |   cleared stale pidfile priority.pid
+    |   cleared stale pidfile worker-1.pid
+    |   clearing stale claims (dead-pid worker claims):
+    |   sweeping orphaned bug-fix worktrees:
+    |   sweeping orphaned orch worktrees:
+    |   sweeping gauntlet dirs of closed PRDs:
+    |   freeing orphaned agent-working (dead-session issues):
+    | ── recovery done (0 issue(s) freed) ──
+    | Starting Harness delivery fleet — pool of 1 workers (one lane each) + 1 priority bug lane:
+    | Launching 1 pool worker(s) (one lane each, poll=300s):
+    | ACT roll: adopted untracked worker-1 worker pid 15536 into worker-1.pid (on the current engine)
+    |   worker-1: already running (pid 15536)
+    | Launching the priority bug lane (one lane, poll=60s):
+    | ACT roll: adopted untracked priority worker pid 15876 into priority.pid (on the current engine)
+    |   priority: already running (pid 15876)
+    | 
+    | Monitor:  harness/status.sh          Watch a unit: harness/attach.sh <unit> [issue]
+    | Stop all: harness/stop.sh
+  ok: still exactly two workers for this fleet after start --recover (POOL + the priority lane)
+  ok: the live worker-1 is named by its pid file
+  ok: the live priority lane is named by its pid file
+  ok: the original worker-1 was adopted, not replaced
+  ok: the choice is printed, with the pid
+  ok: a plain start changes nothing
+-- a worker on an older engine is stopped and replaced, not adopted
+  ok: the old-engine worker was stopped
+  ok: ...and a replacement is named by the pid file
+  ok: ...one worker per slot again
+  ok: ...and the stop is printed
+=== 2. an untracked worker holding a bug claim is not killed, and its slot gets no second worker ===
+    | ── recovery sweep (crash / new-machine) ──
+    |   clearing stale claims (dead-pid worker claims):
+    |   sweeping orphaned bug-fix worktrees:
+    |   sweeping orphaned orch worktrees:
+    |   sweeping gauntlet dirs of closed PRDs:
+    |   freeing orphaned agent-working (dead-session issues):
+    | ── recovery done (0 issue(s) freed) ──
+    | Starting Harness delivery fleet — pool of 1 workers (one lane each) + 1 priority bug lane:
+    | Launching 1 pool worker(s) (one lane each, poll=300s):
+    | WARN roll: untracked worker-1 worker pid 19273 holds a bug claim — not stopped
+    | WARN roll: worker-1 NOT launched: live untracked worker pid 19273 holds a bug claim (a second worker would race it); it is rolled once the claim is released
+    |   worker-1: NOT started — a live worker holding a bug claim is not in its pid file (see above)
+    | Launching the priority bug lane (one lane, poll=60s):
+    |   priority: started (pid 19935) — log C:/hx-1279/tmp/tmp.vVLX74B16u/test_duplicate_workers.sh/tmp/tmp.ZSJyLTqyh8/two/.harness/run/priority.log
+    | 
+    | Monitor:  harness/status.sh          Watch a unit: harness/attach.sh <unit> [issue]
+    | Stop all: harness/stop.sh
+  ok: the bug-claim holder is still alive
+  ok: worker-1's slot got no second worker (the holder + the priority lane)
+  ok: no pid file names a second worker-1
+  ok: the refusal prints the offending pid
+  ok: claim released: the holder is stopped by the next start
+  ok: ...and a worker now owns the slot
+=== 3. fleet_roll reports and stops an untracked worker ===
+  ok: setup: three workers (one extra)
+  ok: dry run logs the untracked worker
+  ok: ...and changes nothing
+  ok: the roll stopped the untracked worker
+  ok: ...and logged it
+  ok: ...the tracked worker was left alone
+  ok: ROLL_RESULT counts it as killed
+-- a bug-claim holder is deferred
+  ok: the holder is alive
+  ok: ...and the roll says so
+  ok: ROLL_RESULT counts it as deferred
+=== 4. status warns about duplicates; a healthy fleet, even mid-fork, shows no warning ===
+  ok: healthy fleet: no warning
+  ok: an untracked worker prints the duplicate-workers warning
+  ok: ...listing its pid and slot
+  ok: setup: the worker has a subshell fork in the process table
+  ok: the fork is not a worker
+  ok: a worker mid-fork shows no warning
+  ok: ...and start launches no second one (the worker + the new priority lane)
+=== 5. a sibling fleet's worker, a grep and a subshell fork are never counted, adopted or killed ===
+  ok: fleet six sees no workers of its own (a sibling's, a grep line and a sleep are not)
+  ok: the sibling's worker survives fleet six's start
+  ok: ...and is still the only one of fleet seven
+  ok: fleet six launched its own worker and lane
+  ok: a symlinked STATE_DIR is the same fleet (compared by realpath)
+-- a worker in a slot the pool does not launch (worker-5 of POOL=1) is stopped, so the fleet stays within POOL + 1
+  ok: the stray worker-5 was stopped
+  ok: ...POOL + the priority lane remain
+=== 6. #1105: a worker whose STATE_DIR is spelled the Windows way (W:/x for /x) belongs to the same fleet ===
+  ok: the worker with the W:/ spelling of its STATE_DIR is found in the process table
+── 43/43 passed
+== run.sh: 1/1 test files passed ==
+SUITE-RESULT 0 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1279
+credentials: GH_TOKEN written nowhere new
+[04:52:56] cleanup: winsma clean (no hx-1279, lock released, no run task or process)
+[04:52:56] run: OK
