@@ -1,4 +1,4 @@
-[03:40:04] run: #1281 on winsma, mode suite: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
+[06:31:55] run: #1281 on winsma, mode suite: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
 # suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
 # NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
 # Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
@@ -54,23 +54,6 @@ say "python3 = $(command -v python3): $(python3 --version 2>&1)"
 export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
-say "######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)"
-(
-  cd src
-  cp bench/fixture-long/hidden/common.py "$HX_DIR/common.fixed"
-  git show 97d4c39:bench/fixture-long/hidden/common.py > bench/fixture-long/hidden/common.py
-  BENCH_FUZZ_CASES=30 python bench/grade.py bench/fixture-long/reference --fixture long > "$HX_DIR/diag.json" 2> "$HX_DIR/diag.err"
-  cat > "$HX_DIR/diag.py" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print("DIAG install=%s passed=%s failed=%s total=%s error=%s" % (d["details"].get("install"), d["passed"], d["failed"], d["total"], d["details"].get("error")))
-for t in [t for t in d["details"]["tests"] if t["status"] != "passed"][:4]:
-    print("DIAG fail", t["id"], repr(t.get("message", "")[:240]))
-PYEOF
-  python "$HX_DIR/diag.py" "$HX_DIR/diag.json" || { echo "DIAG could not read"; head -c 600 "$HX_DIR/diag.err"; }
-  cp "$HX_DIR/common.fixed" bench/fixture-long/hidden/common.py
-  git status --short | head -3
-)
 say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
 start=$SECONDS
 ( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
@@ -87,10 +70,28 @@ n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
 echo "SUITE-RESULT $n failed"
 [[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
 exit 0
-[03:40:10] lock: hx-lock taken by #1281 (hzhn-harness-i1281)
-[03:40:19] guard: before recorded
-[03:40:42] credentials: before scan recorded
-[03:40:42] exec: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
+[06:32:05] lock: free, but #1279 is first in the queue; queue position 4 of 4; waiting 300s
+[06:37:18] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 194s old, held 197s; queue position 3 of 3; waiting 300s
+[06:42:32] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 207s old, held 511s; queue position 3 of 3; waiting 300s
+[06:47:47] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 220s old, held 825s; queue position 3 of 3; waiting 300s
+[06:53:00] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 235s old, held 1139s; queue position 3 of 3; waiting 300s
+[06:58:14] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 248s old, held 1453s; queue position 3 of 3; waiting 300s
+[07:03:22] lock: free, but #1283 is first in the queue; queue position 3 of 3; waiting 300s
+[07:08:37] lock: held by #1283 (hzhn-harness-i1283), heartbeat 124s old, held 127s; queue position 2 of 3; waiting 300s
+[07:13:45] lock: free, but #1280 is first in the queue; queue position 2 of 3; waiting 300s
+[07:19:00] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 182s old, held 185s; queue position 1 of 2; waiting 300s
+[07:24:15] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 196s old, held 500s; queue position 1 of 3; waiting 300s
+[07:29:29] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 210s old, held 814s; queue position 1 of 3; waiting 300s
+[07:34:42] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 223s old, held 1128s; queue position 1 of 3; waiting 300s
+[07:39:56] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 237s old, held 1441s; queue position 1 of 3; waiting 300s
+[07:45:07] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 248s old, held 1753s; queue position 1 of 2; waiting 300s
+[07:50:20] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 260s old, held 2066s; queue position 1 of 2; waiting 300s
+[07:55:34] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 274s old, held 2379s; queue position 1 of 3; waiting 300s
+[08:00:48] lock: held by #1280 (hzhn-bug-VocanicZ_Harness-1280-fix), heartbeat 287s old, held 2693s; queue position 1 of 3; waiting 300s
+[08:05:57] lock: hx-lock taken by #1281 (hzhn-harness-i1281)
+[08:06:07] guard: before recorded
+[08:06:30] credentials: before scan recorded
+[08:06:30] exec: export HX_BRANCH=issue/1281 HX_VERBOSE=1 HX_TESTS="test_bench_crossover.py test_bench_fuzz.py test_bench_harness.py test_bench_hx.py test_bench_long.py test_pipe_closed.py test_review_findings.py test_bench_medium_fuzz.py test_bench_large_fuzz.py"
 # suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
 # NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
 # Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
@@ -146,23 +147,6 @@ say "python3 = $(command -v python3): $(python3 --version 2>&1)"
 export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
-say "######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)"
-(
-  cd src
-  cp bench/fixture-long/hidden/common.py "$HX_DIR/common.fixed"
-  git show 97d4c39:bench/fixture-long/hidden/common.py > bench/fixture-long/hidden/common.py
-  BENCH_FUZZ_CASES=30 python bench/grade.py bench/fixture-long/reference --fixture long > "$HX_DIR/diag.json" 2> "$HX_DIR/diag.err"
-  cat > "$HX_DIR/diag.py" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print("DIAG install=%s passed=%s failed=%s total=%s error=%s" % (d["details"].get("install"), d["passed"], d["failed"], d["total"], d["details"].get("error")))
-for t in [t for t in d["details"]["tests"] if t["status"] != "passed"][:4]:
-    print("DIAG fail", t["id"], repr(t.get("message", "")[:240]))
-PYEOF
-  python "$HX_DIR/diag.py" "$HX_DIR/diag.json" || { echo "DIAG could not read"; head -c 600 "$HX_DIR/diag.err"; }
-  cp "$HX_DIR/common.fixed" bench/fixture-long/hidden/common.py
-  git status --short | head -3
-)
 say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
 start=$SECONDS
 ( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
@@ -179,32 +163,16 @@ n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
 echo "SUITE-RESULT $n failed"
 [[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
 exit 0
-[03:40:44] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1281/home | USERPROFILE=C:\hx-1281\home | TMPDIR=C:/hx-1281/tmp
-[03:40:44] == clone issue/1281
-[03:41:10] src at 6344559
-[03:41:10] == venv
-[03:41:37] jq = /c/hx-1281/jqbin/jq: jq-1.8.1
-[03:41:39] python3 = /c/hx-1281/venv/Scripts/python3: Python 3.13.5
-[03:41:39] ######## diag cause 7: the reference graded with the UNFIXED hidden common.py (97d4c39)
-DIAG install=pip passed=40 failed=45 total=85 error=None
-DIAG fail DedupeTests.test_first_by_default '- c,4,y | ?      - | + c,4,y'
-DIAG fail DedupeTests.test_keep_equals_form '- a,1,x | ?      - | + a,1,x'
-DIAG fail DedupeTests.test_keep_last_in_place_of_the_last '- a,1,x | ?      - | + a,1,x'
-DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
-[03:42:08] ######## test/run.sh (per-test cap 600s)
-[04:28:26] run.sh finished rc=1 after 2778s
-  [test_bench_harness.py] Traceback (most recent call last):
-  [test_bench_harness.py] Traceback (most recent call last):
-  [test_bench_harness.py] Traceback (most recent call last):
-  [test_bench_harness.py]   FAIL: test_session_prefix_is_per_run_and_the_env_scrub_units — 
-  [test_bench_hx.py] Traceback (most recent call last):
-  [test_bench_hx.py] Traceback (most recent call last):
-  [test_bench_hx.py] Traceback (most recent call last):
-  [test_bench_hx.py]   FAIL: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran — 
-  [test_bench_hx.py]   FAIL: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else — []
-  [test_bench_hx.py] Traceback (most recent call last):
-  [test_pipe_closed.py]   FAIL: test_read_only_commands_exit_0_into_a_closed_pipe — (['doctor'], 1, '')
-  [test_pipe_closed.py]   FAIL: test_update_rollback_into_a_closed_pipe_flips_and_redeploys — CompletedProcess(args=['C:\\Program Files\\Git\\usr\\bin\\bash.EXE', 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_pipe_closed.py\\tmp\\tmprsxgko0n\\host\\releases\\v0.2.0\\bin\\harness', 'update', '--rollback'], returncode=2, stdout='', stderr='harness update: no previous release to roll back to; engine unchanged at v0.2.0\n')
+[08:06:32] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1281/home | USERPROFILE=C:\hx-1281\home | TMPDIR=C:/hx-1281/tmp
+[08:06:32] == clone issue/1281
+[08:06:57] src at 7678d8c
+[08:06:57] == venv
+[08:07:21] jq = /c/hx-1281/jqbin/jq: jq-1.8.1
+[08:07:22] python3 = /c/hx-1281/venv/Scripts/python3: Python 3.13.5
+[08:07:22] ######## test/run.sh (per-test cap 600s)
+[09:02:57] run.sh finished rc=1 after 3335s
+  [test_bench_harness.py]   FAIL: test_a_fleet_that_died_is_restarted_with_recover — ('bench guard: OK — acct seven_day 10% + 80% + 2% = 92% <= 98%\nbench: harness error: C:\\hx-1281\\tmp\\tmp.jkWmuH1MZv\\test_bench_harness.py\\tmp\\bench-test-tztwjah6\\results\\t1\\harness.json\n', "bench: INVALID RUN: the harness arm's quality scan was skipped (skipped (docker daemon not reachable: Cannot connect to the Docker daemon at unix:///var/run/docker.sock)); a host problem must not count against an arm: fix it and rerun the whole run\n")
+  [test_bench_harness.py]   FAIL: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none — 
 ######## full run.sh output
 | == test_bench_crossover.py ==
 |   ok: test_a_cell_is_the_median_and_range_and_a_single_run_is_n_1
@@ -242,46 +210,10 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_what_counts_leaves_room_where_the_brief_does
 | ── all pass
 | == test_bench_harness.py ==
-| Exception in thread Thread-35 (reader):
-| Exception in thread Thread-37 (reader):
-| Exception in thread Thread-36 (reader):
-| Traceback (most recent call last):
-| Traceback (most recent call last):
-| Traceback (most recent call last):
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-|   File "C:\hx-1281\src\test\test_bench_harness.py", line 700, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_harness.py\\tmp\\tmpvattmimc\\prds.json'
 |   ok: test_a_capped_run_stops_only_the_fleet_it_started
 |   ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
 |   ok: test_a_finished_run_stops_only_the_fleet_it_started
-|   ok: test_a_fleet_that_died_is_restarted_with_recover
+|   FAIL: test_a_fleet_that_died_is_restarted_with_recover — ('bench guard: OK — acct seven_day 10% + 80% + 2% = 92% <= 98%\nbench: harness error: C:\\hx-1281\\tmp\\tmp.jkWmuH1MZv\\test_bench_harness.py\\tmp\\bench-test-tztwjah6\\results\\t1\\harness.json\n', "bench: INVALID RUN: the harness arm's quality scan was skipped (skipped (docker daemon not reachable: Cannot connect to the Docker daemon at unix:///var/run/docker.sock)); a host problem must not count against an arm: fix it and rerun the whole run\n")
 |   ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
 |   ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
 |   ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
@@ -295,8 +227,8 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
 |   ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
 |   ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
-|   FAIL: test_session_prefix_is_per_run_and_the_env_scrub_units — 
-|   ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+|   ok: test_session_prefix_is_per_run_and_the_env_scrub_units
+|   FAIL: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none — 
 |   ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
 |   ok: test_the_fake_harness_board_writes_are_atomic
 |   ok: test_the_front_door_and_the_fleet_run_on_an_isolated_config_with_only_the_engines_skills_and_no_plugins
@@ -308,47 +240,11 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_the_matched_arm_takes_model_and_effort_overrides
 |   ok: test_the_run_fleet_is_isolated_from_the_hosts
 |   ok: test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling
-| ── 1 FAILED
+| ── 2 FAILED
 | == test_bench_hx.py ==
-| Exception in thread Thread-37 (reader):
-| Exception in thread Thread-39 (reader):
-| Exception in thread Thread-38 (reader):
-| Traceback (most recent call last):
-| Traceback (most recent call last):
-| Traceback (most recent call last):
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
-|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 1043, in _bootstrap_inner
-|     self.run()
-|     ~~~~~~~~^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\threading.py", line 994, in run
-|     self._target(*self._args, **self._kwargs)
-|     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-|   File "C:\hx-1281\src\test\test_bench_hx.py", line 329, in reader
-|     with open(p) as f: s = f.read()
-|          ~~~~^^^
-| PermissionError: [Errno 13] Permission denied: 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpboieg1ut\\prds.json'
-|   FAIL: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran — 
+|   ok: test_a_capped_run_stops_the_hx_run_and_still_measures_what_ran
 |   ok: test_a_failed_hx_init_is_a_recorded_error_and_nothing_runs
-|   FAIL: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else — []
+|   ok: test_a_finished_run_stops_the_hx_run_it_started_with_sigint_and_nothing_else
 |   ok: test_an_hx_run_that_exits_before_the_prd_closes_is_started_again
 |   ok: test_an_hx_run_that_never_stays_up_is_a_recorded_error_after_three_restarts
 |   ok: test_install_clones_the_pinned_commit_and_refuses_any_other
@@ -356,19 +252,10 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_the_brief_is_filed_with_hx_prd_and_run_watch_starts_with_default_config
 |   ok: test_the_environment_is_scrubbed_of_the_hosts_fleet_and_api_keys
 |   ok: test_the_fake_hx_board_writes_are_atomic
-| Traceback (most recent call last):
-|   File "C:\hx-1281\src\test\test_bench_hx.py", line 353, in <module>
-|     try: fn(); print(f"  ok: {name}")
-|          ~~^^
-|   File "C:\hx-1281\src\test\test_bench_hx.py", line 254, in test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_forwarder
-|     assert p.wait(timeout=20) == 0, "the forwarder ends with hx run"
-|            ~~~~~~^^^^^^^^^^^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\subprocess.py", line 1280, in wait
-|     return self._wait(timeout=timeout)
-|            ~~~~~~~~~~^^^^^^^^^^^^^^^^^
-|   File "C:\Users\ampna\AppData\Local\Programs\Python\Python313\Lib\subprocess.py", line 1609, in _wait
-|     raise TimeoutExpired(self.args, timeout)
-| subprocess.TimeoutExpired: Command '['C:\\hx-1281\\venv\\Scripts\\python3.exe', '-c', "import os, signal, subprocess, sys, threading, time\nW = sys.platform == 'win32'\nif W:\n    import ctypes\n    from ctypes import wintypes as wt\n    k = ctypes.WinDLL('kernel32', use_last_error=True)\n    class IO(ctypes.Structure): _fields_ = [(n, ctypes.c_uint64) for n in 'abcdef']\n    class BASIC(ctypes.Structure): _fields_ = [('a', ctypes.c_int64), ('b', ctypes.c_int64), ('LimitFlags', wt.DWORD), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t), ('e', wt.DWORD), ('f', ctypes.c_size_t), ('g', wt.DWORD), ('h', wt.DWORD)]\n    class EXT(ctypes.Structure): _fields_ = [('Basic', BASIC), ('Io', IO), ('a', ctypes.c_size_t), ('b', ctypes.c_size_t), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t)]\n    k.CreateJobObjectW.restype = wt.HANDLE\n    k.GetCurrentProcess.restype = wt.HANDLE\n    k.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]\n    k.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]\n    job = k.CreateJobObjectW(None, None)\n    ext = EXT(); ext.Basic.LimitFlags = 0x2000\n    if job and k.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)):\n        k.AssignProcessToJobObject(job, k.GetCurrentProcess())\nstopfile = sys.argv[1]\np = subprocess.Popen(sys.argv[2:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if W else 0)\nSTOP = signal.CTRL_BREAK_EVENT if W else signal.SIGINT\ndef fwd(*_): p.send_signal(STOP)\ndef term(*_):\n    fwd(); threading.Timer(7.0, fwd).start()\nsignal.signal(signal.SIGINT, fwd); signal.signal(signal.SIGTERM, term)\nif W: signal.signal(signal.SIGBREAK, fwd)\nstopped = False\nwhile p.poll() is None:\n    if not stopped and os.path.exists(stopfile):\n        stopped = True; term()\n    time.sleep(0.05)\nsys.exit(p.returncode)\n", 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_bench_hx.py\\tmp\\tmpexolx63o\\hx-run-1.stop', 'C:\\hx-1281\\venv\\Scripts\\python3.exe', '-c', "import signal, sys, time\ndef on(*_):\n    open('C:\\\\hx-1281\\\\tmp\\\\tmp.RY5qjuhmYb\\\\test_bench_hx.py\\\\tmp\\\\tmpexolx63o\\\\sigint.log', 'a').write('stop\\n'); sys.exit(0)\nsignal.signal(signal.SIGINT, on)\nif hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, on)\nopen('C:\\\\hx-1281\\\\tmp\\\\tmp.RY5qjuhmYb\\\\test_bench_hx.py\\\\tmp\\\\tmpexolx63o\\\\up', 'w').write('up'); time.sleep(60)\n"]' timed out after 20 seconds
+|   ok: test_the_forwarder_stops_hx_run_once_on_a_stop_file_with_no_signal_to_the_forwarder
+|   ok: test_the_real_pin_is_a_full_commit_sha_and_the_arm_is_loadable_by_the_runner
+|   ok: test_the_runner_stops_a_process_through_its_own_stop_channel_at_a_cap_when_it_has_one
+| ── all pass
 | == test_bench_long.py ==
 |   ok: test_a_reference_that_times_out_is_a_fuzz_error_not_agreement
 |   ok: test_gh_seed_commits_the_existing_code_beside_the_brief_and_only_the_brief_without_one
@@ -401,12 +288,12 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_no_subprocess_here_starts_a_bare_bash
 |   skip: no /proc
 |   ok: test_pipe_safe_exec_leaves_the_subcommand_only_the_relay_on_fd_1
-|   FAIL: test_read_only_commands_exit_0_into_a_closed_pipe — (['doctor'], 1, '')
+|   ok: test_read_only_commands_exit_0_into_a_closed_pipe
 |   ok: test_tier_decide_and_thresholds_into_a_closed_pipe_are_quiet
 |   ok: test_uninstall_force_into_a_closed_pipe_still_removes_everything
-|   FAIL: test_update_rollback_into_a_closed_pipe_flips_and_redeploys — CompletedProcess(args=['C:\\Program Files\\Git\\usr\\bin\\bash.EXE', 'C:\\hx-1281\\tmp\\tmp.RY5qjuhmYb\\test_pipe_closed.py\\tmp\\tmprsxgko0n\\host\\releases\\v0.2.0\\bin\\harness', 'update', '--rollback'], returncode=2, stdout='', stderr='harness update: no previous release to roll back to; engine unchanged at v0.2.0\n')
+|   ok: test_update_rollback_into_a_closed_pipe_flips_and_redeploys
 |   ok: test_windows_einval_on_a_closed_pipe_is_a_closed_pipe_not_a_write_failure
-| ── 2 FAILED
+| ── all pass
 | == test_review_findings.py ==
 | test_at_most_one_issue_for_many_findings
 |   ok: K=1: the plan holds one issue body or none, never a list
@@ -559,18 +446,14 @@ DIAG fail DedupeTests.test_text_equality '- 1.0 | ?    - | + 1.0'
 |   ok: test_the_time_cap_stops_starting_new_cases
 |   ok: test_what_counts_leaves_room_where_the_brief_does
 | ── all pass
-| == run.sh: 6/9 test files passed ==
+| == run.sh: 8/9 test files passed ==
 | FAILED: test_bench_harness.py
-| FAILED: test_bench_hx.py
-| FAILED: test_pipe_closed.py
 ######## end of run.sh output
-== run.sh: 6/9 test files passed ==
+== run.sh: 8/9 test files passed ==
 FAILED: test_bench_harness.py
-FAILED: test_bench_hx.py
-FAILED: test_pipe_closed.py
-SUITE-RESULT 3 failed
+SUITE-RESULT 1 failed
 WS-EXIT 0
 guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1281
 credentials: GH_TOKEN written nowhere new
-[04:29:55] cleanup: winsma clean (no hx-1281, lock released, no run task or process)
-[04:29:55] run: OK
+[09:04:48] cleanup: winsma clean (no hx-1281, lock released, no run task or process)
+[09:04:48] run: OK

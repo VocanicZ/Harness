@@ -74,6 +74,7 @@ elif cmd == "_worker":
     n = int(argv[2])
     time.sleep(0.3)
     if os.environ.get("FAKE_DIE_ONCE") and n == 1:
+        if os.name == "nt": time.sleep(4)   # #1281: the arm has to see the fleet up once, and a native Windows front-door turn takes longer than 0.3 s to end
         sys.exit(0)
     home = os.environ["HARNESS_HOME"]; cfg = os.environ["CLAUDE_CONFIG_DIR"]
     sid = "lane-%d" % n
@@ -203,6 +204,18 @@ class Arm:
 
     def result(self, arm="harness"):
         return self.e.result(arm)
+
+    def why(self, arm="harness"):
+        """What the arm recorded when it failed (the error and the tail of its log), for an assertion message (#1281)."""
+        try:
+            res = os.path.join(self.e.results, "t1")
+            out = [json.load(open(os.path.join(res, arm + ".json"), encoding="utf-8")).get("error")]
+            for f in sorted(os.listdir(res)):
+                if f.startswith(arm) and f.endswith(".log"):
+                    out.append(open(os.path.join(res, f), encoding="utf-8", errors="replace").read()[-1500:])
+            return out
+        except Exception as e:
+            return "no record: %r" % (e,)
 
     def decoy_alive(self):
         return self.decoy.poll() is None
@@ -565,7 +578,7 @@ def test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped(a):
 @with_arm(["start|ok"], extra_env=dict(HOST, FAKE_DIE_ONCE="1"))
 def test_a_fleet_that_died_is_restarted_with_recover(a):
     p = a.run("harness")
-    assert p.returncode == 0, (p.stdout, p.stderr)
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
     r = a.result()
     assert r["status"] == "ok" and r["counts"]["fleet_restarts"] == 1, r
     starts = calls_of(a, "start")
@@ -588,7 +601,8 @@ def test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_
 
 @with_arm(["start|ok"], extra_env=dict(FAKE_DIE_ONCE="1"))
 def test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none(a):
-    assert a.run("harness").returncode == 0
+    p = a.run("harness")
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
     r = a.result()
     logs = os.path.join(a.e.results, "t1", "harness.logs")
     assert harness_arm.front_restarts(logs) == 0, "one `harness start` is the launch, not a restart"
