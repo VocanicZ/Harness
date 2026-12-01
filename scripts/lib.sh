@@ -1883,7 +1883,7 @@ quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf c
       python3 "$WAITLIB_PY" forget --dir "$RUN_DIR" --issue "$n" 2>/dev/null
       parked_live_clear "$n"   # the park is over — the issue is claimable again at once
       harness_event wait_done cond="${cond:-none}" resume=redispatch repo="$SLUG" issue="$n" ${gone:+reason=producer_gone}
-      [[ -n "$gone" ]] && gh issue comment "$n" -R "$SLUG" --body "The job this issue was parked for died before it finished ($gone). The run is lost: restart it when this issue resumes, keep its files outside \$TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), and start it with \`harness-wait spawn\` so the engine runs it on the host: a job the lane starts itself, even with \`setsid\`/\`nohup\`, is killed when the session ends (#1275, #1291)." >/dev/null 2>&1
+      [[ -n "$gone" ]] && gh issue comment "$n" -R "$SLUG" --body "The job this issue was parked for died before it finished ($gone). The run is lost: restart it when this issue resumes, keep its files outside \$TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), and start it with \`harness-wait spawn\` so the engine runs it on the host: a job the lane starts itself, detached or not, is killed when the session ends (#1275, #1291)." >/dev/null 2>&1
     fi
   done
   return 0; }
