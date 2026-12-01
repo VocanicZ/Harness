@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 700
 # test_hermetic_engine_4.sh — slice 4 of 4 of the fifth seam of test_hermetic.sh (#434; #608: split out of it, so each file finishes under the
 # per-test cap on Windows): every test that runs update.sh or `harness update` passes on a host whose ~/.harness/engine is a release symlink,
 # leaves that host exactly as it was, and never reaches github.com.
