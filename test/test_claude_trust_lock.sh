@@ -15,10 +15,12 @@ export HARNESS_CLI=claude HARNESS_AUTONOMOUS=true
 CFG="$RUN_DIR/cfg.json"; export HARNESS_CLAUDE_CONFIG="$CFG"
 LOCK="$CFG.lock"
 
-has_proj(){ python3 -c 'import json,sys
+# The key is looked up verbatim: argv would be rewritten by MSYS for a native python (/other -> C:/Program Files/Git/other), so it
+# goes through MSYS2_ARG_CONV_EXCL, and the config path is the native spelling (#1277).
+has_proj(){ MSYS2_ARG_CONV_EXCL='*' python3 -c 'import json,sys
 p = json.load(open(sys.argv[1])).get("projects", {}).get(sys.argv[2], {})
-sys.exit(0 if p.get("hasTrustDialogAccepted") is True else 1)' "$CFG" "$1"; }
-topkey(){ python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "<absent>"))' "$CFG" "$1"; }
+sys.exit(0 if p.get("hasTrustDialogAccepted") is True else 1)' "$(native_path "$CFG")" "$1"; }
+topkey(){ MSYS2_ARG_CONV_EXCL='*' python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "<absent>"))' "$(native_path "$CFG")" "$1"; }
 
 # fake_claude_save <hold seconds> — what Claude Code's saveConfigWithLock does, slowly: take <cfg>.lock (mkdir), read the file,
 # hold, write the stale copy back with its own change, release. Prints "locked" once it holds the lock.

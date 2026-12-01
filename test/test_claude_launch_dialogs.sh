@@ -106,6 +106,31 @@ assert_eq "$(entry "$WINDIR_" hasTrustDialogAccepted)" "True" "windows: ...and s
 CFG="$CFG_BAK"
 HARNESS_CLAUDE_CONFIG="$WINCFG" PATH="$RUN_DIR/cyg:$PATH" HARNESS_PLATFORM=windows assert_ok "windows: claude_trusted holds for both spellings" cli_trusted "$WINDIR_"
 
+echo "=== MSYS converts an env var that looks like a POSIX path list (a stand-in python3, on every OS): the keys stay verbatim (#1277) ==="
+# Git Bash rewrites the value of an environment variable handed to a native program unless MSYS2_ENV_CONV_EXCL names it. The stand-in
+# python3 does that to DIRS (every line gets a mangled prefix) and leaves it alone when the exclusion is set, so a writer or reader
+# that hands the dir list over in DIRS without the exclusion files its keys under mangled spellings Claude Code never reads.
+REALPY="$(command -v python3)"
+mkdir -p "$RUN_DIR/msys"
+cat > "$RUN_DIR/msys/python3" <<MSYSPY
+#!/bin/sh
+case ";\${MSYS2_ENV_CONV_EXCL:-};" in *";DIRS;"*|*";DIRS"*) ;; *)
+  if [ -n "\${DIRS+x}" ]; then DIRS="\$(printf '%s\\n' "\$DIRS" | sed 's/^/MANGLED;/')"; export DIRS; fi;; esac
+exec "$REALPY" "\$@"
+MSYSPY
+chmod +x "$RUN_DIR/msys/python3"
+MSYSCFG="$RUN_DIR/msyscfg.json"; MSYSDIR="/c/hx-msys/lane"
+echo '{"projects":{"/pre":{"hasTrustDialogAccepted":true}}}' > "$MSYSCFG"
+HARNESS_CLAUDE_CONFIG="$MSYSCFG" PATH="$RUN_DIR/msys:$RUN_DIR/cyg:$PATH" HARNESS_PLATFORM=windows ensure_trusted "$MSYSDIR"
+assert_eq "$("$REALPY" -c 'import json,sys; print(",".join(sorted(json.load(open(sys.argv[1]))["projects"])))' "$MSYSCFG")" \
+  "/c/hx-msys/lane,/pre,C:/hx-msys/lane" "claude_trust files exactly the MSYS and native spellings (plus the fixture's own key)"
+HARNESS_CLAUDE_CONFIG="$MSYSCFG" PATH="$RUN_DIR/msys:$RUN_DIR/cyg:$PATH" HARNESS_PLATFORM=windows assert_ok "claude_trusted holds under both spellings" cli_trusted "$MSYSDIR"
+"$REALPY" - "$MSYSCFG" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); del d["projects"]["C:/hx-msys/lane"]["hasClaudeMdExternalIncludesWarningShown"]; json.dump(d, open(sys.argv[1], "w"))
+PY
+HARNESS_CLAUDE_CONFIG="$MSYSCFG" PATH="$RUN_DIR/msys:$RUN_DIR/cyg:$PATH" HARNESS_PLATFORM=windows assert_no "claude_trusted fails when the native-spelling entry lacks the warning bit" cli_trusted "$MSYSDIR"
+
 echo "=== a plain (non-worktree) dir gets only its own entry ==="
 PLAIN="$RUN_DIR/plain"; mkrepo "$PLAIN"; ensure_trusted "$PLAIN"
 assert_eq "$(entry "$PLAIN" hasClaudeMdExternalIncludesWarningShown)" "True" "plain repo: warning shown"

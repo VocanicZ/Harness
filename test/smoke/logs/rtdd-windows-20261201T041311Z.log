@@ -1,0 +1,374 @@
+[04:13:13] run: #1277 on winsma, mode suite: export HX_BRANCH=issue/1277 HX_VERBOSE=1 HX_TESTS="test_agy.sh test_claude_launch_dialogs.sh test_claude_trust_lock.sh test_spawn.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[04:13:31] lock: held by #1281 (hzhn-harness-i1281), heartbeat 195s old, held 2001s; queue position 3 of 3; waiting 300s
+[04:18:50] lock: held by #1281 (hzhn-harness-i1281), heartbeat 211s old, held 2318s; queue position 3 of 3; waiting 300s
+[04:24:06] lock: held by #1281 (hzhn-harness-i1281), heartbeat 227s old, held 2634s; queue position 3 of 3; waiting 300s
+[04:29:17] lock: held by #1281 (hzhn-harness-i1281), heartbeat 240s old, held 2948s; queue position 3 of 3; waiting 300s
+[04:34:34] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 16s old, held 18s; queue position 2 of 4; waiting 300s
+[04:39:53] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 35s old, held 337s; queue position 2 of 4; waiting 300s
+[04:45:13] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 53s old, held 656s; queue position 2 of 4; waiting 300s
+[04:50:40] lock: held by #1279 (hzhn-bug-VocanicZ_Harness-1279-fix), heartbeat 78s old, held 982s; queue position 2 of 4; waiting 300s
+[04:55:56] lock: free, but #1283 is first in the queue; queue position 2 of 5; waiting 300s
+[05:01:15] lock: held by #1283 (hzhn-harness-i1283), heartbeat 6s old, held 310s; queue position 1 of 4; waiting 300s
+[05:06:30] lock: held by #1283 (hzhn-harness-i1283), heartbeat 22s old, held 626s; queue position 1 of 4; waiting 300s
+[05:11:42] lock: hx-lock taken by #1277 (hzhn-bug-VocanicZ_Harness-1277-fix)
+[05:11:52] guard: before recorded
+[05:12:17] credentials: before scan recorded
+[05:12:17] exec: export HX_BRANCH=issue/1277 HX_VERBOSE=1 HX_TESTS="test_agy.sh test_claude_launch_dialogs.sh test_claude_trust_lock.sh test_spawn.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[05:12:19] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1277/home | USERPROFILE=C:\hx-1277\home | TMPDIR=C:/hx-1277/tmp
+[05:12:19] == clone issue/1277
+[05:12:41] src at 9976740
+[05:12:41] == venv
+[05:13:06] jq = /c/hx-1277/jqbin/jq: jq-1.8.1
+[05:13:07] python3 = /c/hx-1277/venv/Scripts/python3: Python 3.13.5
+[05:13:07] ######## test/run.sh (per-test cap 600s)
+[05:23:16] run.sh finished rc=0 after 609s
+######## full run.sh output
+| == test_agy.sh ==
+| === Group 1: Config defaults ===
+|   ok: default HARNESS_CLI is claude
+|   ok: default HARNESS_AGY_BIN is agy
+|   ok: default HARNESS_AGY_FLAGS
+| === Group 2: Workspace trust ===
+|   ok: trust file created
+|   ok: repo1 trusted
+|   ok: trust is a trustedWorkspaces entry
+|   ok: repo1 still trusted
+|   ok: repo2 trusted
+|   ok: ensure_trusted with HARNESS_CLI=agy writes to agy trust file
+|   ok: ensure_trusted with HARNESS_CLI=claude does not write to agy trust file
+|   ok: ensure_trusted with HARNESS_CLI=claude writes to claude config
+| === Group 3: Agent launch ===
+| 12:13:17 [harness] WARN lean lane: skill rtdd not found (/c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_agy.sh/tmp/tmp.MfisiIqAkw/user-skills/rtdd) — this lane starts without it; it runs the full suite instead of rtdd rounds (harness setup installs it: rtdd skill install)
+| 12:13:21 [harness] launched session sess-claude (cwd /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_agy.sh/tmp/tmp.MfisiIqAkw/worktree)
+|   ok: launch_agent for claude invokes CLAUDE_BIN with --session-id
+| 12:13:24 [harness] WARN lean lane: skill rtdd not found (/c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_agy.sh/tmp/tmp.MfisiIqAkw/user-skills/rtdd) — this lane starts without it; it runs the full suite instead of rtdd rounds (harness setup installs it: rtdd skill install)
+| 12:13:27 [harness] launched session sess-claude-alias (cwd /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_agy.sh/tmp/tmp.MfisiIqAkw/worktree)
+|   ok: launch_claude alias invokes CLAUDE_BIN
+| 12:13:32 [harness] launched session sess-agy (cwd /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_agy.sh/tmp/tmp.MfisiIqAkw/worktree)
+|   ok: launch_agent for agy invokes AGY_BIN with AGY_FLAGS and -i
+| === Group 4: Watchdog patterns ===
+|   ok: matches Claude cancel
+|   ok: matches Claude background
+|   ok: matches agy Generating...
+|   ok: session_limit_idle detects Claude ❯ prompt
+|   ok: session_limit_idle detects agy > prompt
+|   ok: session_stalled detects Claude ❯ prompt on API Error
+|   ok: session_stalled detects agy > prompt on its retry give-up
+| === Group 5: Setup & Start checks ===
+|   ok: setup.sh warns on missing agy when HARNESS_CLI=agy
+|   ok: setup.sh succeeds when agy is present
+|   ok: start.sh errors when agy is missing
+| === Group 6: Status display ===
+|   ok: status.sh prints 'agy session(s) live' when HARNESS_CLI=agy
+|   ok: status.sh prints 'claude session(s) live' when HARNESS_CLI=claude
+| === Group 7: Stop hook execution ===
+|   ok: stop-hook.sh is executable
+|   ok: hook allows when no loop file
+|   ok: hook continues when promise not fulfilled
+|   ok: loop file still exists
+|   ok: hook allows when promise fulfilled
+|   ok: loop file unlinked after completion
+|   ok: hook allows on max iterations
+|   ok: loop file unlinked after max iterations
+|   ok: agy: the promise inside tool output does not end the loop
+|   ok: agy: loop file kept while the model has not output the promise
+|   ok: agy: the model's own promise ends the loop
+|   ok: agy: loop file removed on the model's promise
+| === Group 8 (#256): usage cache, transient regex, session id ===
+|   ok: agy usage cache: a reader holding the old cache is not rewritten under it
+|   ok: agy usage cache: the refresh replaces the cache
+|   ok: agy usage cache: no temp file left beside it
+|   ok: agy usage: a bad reset_time skips its row and keeps the rest
+|   ok: agy transient regex: the retrying status does not match
+|   ok: agy transient regex: the give-up line matches
+|   ok: agy: a pane still retrying is not stalled
+|   ok: agy: a pane still retrying reads as busy
+|   ok: agy: a tool-permission prompt is not the input prompt
+|   ok: agy: a worktree agy_trust pre-accepted opens with no trust dialog
+|   ok: agy: a directory under a trusted one still shows the trust dialog
+|   ok: agy session id: no launch recorded, the mapped id stands
+|   ok: agy session id: right after a relaunch, the previous session's id is not reported
+|   ok: agy session id: the conversation started since the launch is reported
+|   ok: every agy headless-* matrix cell is ok
+|   ok: …and it has all 14 of them
+|   ok: agy is a headless CLI
+|   ok: …and the headless backend does not refuse it as tmux-only
+|   ok: agy's lane rows pass under HARNESS_PLATFORM=windows (8 of them)
+|   ok: …and none is red
+| ── 58/58 passed
+| == test_claude_launch_dialogs.sh ==
+| === bypass: the dialog's accepted bit goes into settings.local.json ===
+|   ok: claude_bypass writes skipDangerousModePermissionPrompt: true
+|   ok: …beside permissions.defaultMode
+|   ok: claude_bypassed holds with both
+|   ok: claude_bypassed fails when the skip key is missing
+|   ok: ensure_bypass puts it back
+| === bypass: an existing settings.local.json keeps its other keys ===
+|   ok: unrelated key survives
+|   ok: skip key added
+| === workspace pre-accept: trust + imports-warning-shown, under the lane dir and its main checkout ===
+|   ok: trusted: /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/lane
+|   ok: imports warning shown: /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/lane
+|   ok: imports never approved: /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/lane
+|   ok: trusted: C:/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/main
+|   ok: imports warning shown: C:/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/main
+|   ok: imports never approved: C:/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/main
+|   ok: trusted under its native spelling too: /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/lane
+|   ok: imports warning shown under its native spelling too: /c/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/lane
+|   ok: trusted under its native spelling too: C:/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/main
+|   ok: imports warning shown under its native spelling too: C:/hx-1277/tmp/tmp.7Vt6XE4ixB/test_claude_launch_dialogs.sh/tmp/tmp.oOKLzRpol4/main
+|   ok: the main checkout's existing fields survive
+|   ok: another project's entry survives
+|   ok: top-level keys survive
+|   ok: claude_trusted holds for the lane
+|   ok: claude_trusted fails without the imports-warning flag
+| === an existing imports answer is kept ===
+|   ok: Approved: true stays
+|   ok: Approved: false stays
+| === Windows (a stand-in cygpath, on every OS): the lane is filed under C:/x as well as /c/x (#1110) ===
+|   ok: windows: trusted under C:/hx-win/lane (what Claude Code reads)
+|   ok: windows: imports warning shown under C:/hx-win/lane
+|   ok: windows: ...and still under the MSYS spelling bash holds
+|   ok: windows: claude_trusted holds for both spellings
+| === MSYS converts an env var that looks like a POSIX path list (a stand-in python3, on every OS): the keys stay verbatim (#1277) ===
+|   ok: claude_trust files exactly the MSYS and native spellings (plus the fixture's own key)
+|   ok: claude_trusted holds under both spellings
+|   ok: claude_trusted fails when the native-spelling entry lacks the warning bit
+| === a plain (non-worktree) dir gets only its own entry ===
+|   ok: plain repo: warning shown
+| === fixtures: both launch dialogs are dialogs, never a prompt ===
+|   ok: bypass-dialog: cli_pane_dialog
+|   ok: bypass-dialog: not cli_pane_prompt
+|   ok: imports-dialog: cli_pane_dialog
+|   ok: imports-dialog: not cli_pane_prompt
+| ── 36/36 passed
+| == test_claude_trust_lock.sh ==
+| === claude_trust waits for a Claude save in flight: neither side's write is lost ===
+|   ok: the fake Claude writer holds <cfg>.lock
+|   ok: the pre-accept survived the Claude save (projects[<wd>])
+|   ok: the Claude save's own change survived too
+|   ok: top-level keys survive
+|   ok: an unrelated project survives
+|   ok: <cfg>.lock is gone after both
+|   ok: claude_trusted holds
+| === a fresh lock makes claude_trust wait; it returns once the lock is released ===
+|   ok: claude_trust waited for the held lock (>= 1 s)
+|   ok: …then wrote the pre-accept
+|   ok: <cfg>.lock removed
+| === a stale lock (mtime older than 10 s, no holder) does not block ===
+|   ok: the pre-accept was written
+|   ok: the stale lock was broken at once, not waited out
+|   ok: <cfg>.lock removed
+| === a lock held past the bound: claude_trust logs it, writes anyway, and never blocks launch forever ===
+|   ok: the pre-accept was still written
+|   ok: returned within the bound
+|   ok: the timeout was logged
+| === claude_trust leaves no lock behind on a plain run ===
+|   ok: <cfg>.lock absent
+|   ok: trusted
+| ── 18/18 passed
+| == test_spawn.sh ==
+| === C1: SPEC unbound variable ===
+|   ok: spawn_impl: no unbound-var crash (C1)
+|   ok: spawn_orch: no unbound-var crash (C1)
+| === #67: ensure_trusted pre-accepts the workspace-trust dialog ===
+|   ok: fresh dir trusted; config created from absent (A1)
+|   ok: config is valid JSON after creating from absent (A1)
+|   ok: config still valid JSON after merge (A2)
+|   ok: new path trusted (A2)
+|   ok: top-level key 'userID' preserved (A2)
+|   ok: top-level key 'numStartups' preserved (A2)
+|   ok: existing project entry preserved (A2)
+|   ok: existing project's other fields preserved (A2)
+|   ok: re-trust adds no duplicate project entry (A3)
+|   ok: re-trust leaves the flag true (A3)
+|   ok: config still valid JSON after idempotent re-trust (A3)
+|   ok: config valid JSON after 12 concurrent ensure_trusted (A4 race-safe)
+|   ok: all 12 concurrently-trusted paths present (A4 no lost update)
+|   ok: supervised (HARNESS_AUTONOMOUS=false) does NOT auto-trust (A5)
+|   ok: launch_claude pre-trusts its launch dir (A6 integration)
+| === #67b: ensure_trusted seeds every config Claude Code might read ===
+|   ok: ~/.claude.json trusted (B1)
+|   ok: account 'main' config trusted (B1)
+|   ok: account 'sub' config trusted (B1)
+|   ok: account config still valid JSON after merge (B2)
+|   ok: new path trusted in account config (B2)
+|   ok: account identity/top-level keys preserved (B2)
+|   ok: existing account project entry preserved (B2)
+|   ok: existing project's other fields preserved (B2)
+|   ok: plain $HOME still trusted with no switcher (B3)
+|   ok: unmatched account glob creates nothing (B3)
+|   ok: $CLAUDE_CONFIG_DIR config trusted (B4)
+|   ok: seam config trusted (B5)
+|   ok: seam does not write $HOME/.claude.json (B5)
+|   ok: seam does not write account configs (B5)
+| === #108: launch_claude is a no-op for an already-live session ===
+|   ok: launch_claude returns 0 for an already-live session (#108)
+|   ok: no tmux new-session for a live session (#108)
+|   ok: no tmux send-keys into a live session's pane (#108)
+|   ok: write_state not run; state file untouched (#108)
+|   ok: goal file untouched for a live session (#108)
+|   ok: fresh spawn still calls tmux new-session (#108)
+|   ok: fresh spawn still send-keys exec claude (#108)
+|   ok: fresh spawn writes the goal file (#108)
+|   ok: REVIEW launches the PRD-qualified session
+|   ok: REVIEW runs in its own orch worktree
+|   ok: REVIEW worktree is on a throwaway branch
+|   ok: REVIEW task file written into the worktree
+|   ok: gauntlet dir is PRD-scoped
+|   ok: PLAN still runs in the shared checkout
+|   ok: PLAN uses the p0 session
+|   ok: orch GOAL is PRD-qualified
+|   ok: unit-level GOAL stays bare
+| ── 48/48 passed
+| == run.sh: 4/4 test files passed ==
+######## end of run.sh output
+== run.sh: 4/4 test files passed ==
+SUITE-RESULT 0 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1277
+credentials: GH_TOKEN written nowhere new
+[05:24:34] cleanup: winsma clean (no hx-1277, lock released, no run task or process)
+[05:24:34] run: OK
