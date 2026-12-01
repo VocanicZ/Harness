@@ -43,13 +43,24 @@ tree_state(){ find "$1" -printf '%P %y %l %s %T@\n' | sort; }
 # runs_fleets <file> — the test runs update.sh / `harness update`, supervise.sh / `harness supervise`, or `harness start`.
 runs_fleets(){ grep -v '^[[:space:]]*#' "$1" |
   grep -E '(bash|exec|"\$[A-Za-z_]+/?[a-z./]*)[^#|]*(update|supervise|start)\.sh|harness"?[[:space:]]+(update|supervise|start)([[:space:]]|$|")' >/dev/null; }
-DECOY_PID=""
+DECOY_PID=""; DECOY_START=0
+# The decoy's life must outlive the test it guards (#1279): on Windows a guarded file may run past an hour (`# harness-test-timeout-windows: 5400`
+# on test_supervise_autoupdate_headless.sh), and a decoy whose `sleep` ran out is a false "the live worker was killed". It is killed at the end of
+# each slice loop and by tmp_track anyway, so a long life leaks nothing. HARNESS_DECOY_LIFE_S shortens it (test_decoy_life.sh only).
+DECOY_LIFE="${HARNESS_DECOY_LIFE_S:-86400}"
+# decoy_alive — the decoy worker is still running. When it is not, say why on stderr: "exited on its own" when its sleep ran out (the life was
+# too short for the test it guarded), "killed" when it died early (a real hermeticity break: something signalled a fleet outside its own dirs).
+decoy_alive(){ kill -0 "$DECOY_PID" 2>/dev/null && return 0
+  local age=$((SECONDS - DECOY_START))
+  if (( age >= DECOY_LIFE )); then echo "decoy pid $DECOY_PID exited on its own after ${age}s (its ${DECOY_LIFE}s sleep ran out)" >&2
+  else echo "decoy pid $DECOY_PID was killed after ${age}s (its ${DECOY_LIFE}s life had not ended: a hermeticity break)" >&2; fi
+  return 1; }
 make_live_fleet(){   # LIVE_ROOT: a host root holding ONE registered fleet with a live worker (not in $(): a tmp_track there dies with it)
   LIVE_ROOT="$(mktemp -d)"; tmp_track "$LIVE_ROOT"
   local sd="$LIVE_ROOT/decoy/proj/.harness"; mkdir -p "$LIVE_ROOT/fleets" "$LIVE_ROOT/poller/registry" "$LIVE_ROOT/snapshots" "$sd/run"
   printf ': "${HARNESS_MODE:=single}"\n: "${HARNESS_REPO:=o/decoy}"\n: "${HARNESS_SESS_PREFIX:=decoy}"\n: "${HARNESS_POOL:=1}"\n: "${HARNESS_USE_POLLER:=0}"\n' > "$sd/config"
   (cd "$LIVE_ROOT/decoy/proj" && git init -q .)
-  ( cd "$LIVE_ROOT/decoy/proj" && exec env ENGINE_DIR=/old/engine sleep 3000 </dev/null >/dev/null 2>&1 ) & DECOY_PID=$!
+  ( cd "$LIVE_ROOT/decoy/proj" && exec env ENGINE_DIR=/old/engine sleep "$DECOY_LIFE" </dev/null >/dev/null 2>&1 ) & DECOY_PID=$!; DECOY_START=$SECONDS
   echo "$DECOY_PID" > "$sd/run/worker-1.pid"
   printf '{"prefix":"decoy","project":"%s","run_dir":"%s/run","slugs":[],"started_at":1}\n' "$sd" "$sd" > "$LIVE_ROOT/fleets/decoy.json"
 }

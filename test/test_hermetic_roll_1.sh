@@ -22,7 +22,7 @@ for t in ${mine[@]+"${mine[@]}"}; do
   env -u STATE_DIR -u HARNESS_SESSION -u HARNESS_ISSUE -u HARNESS_PRD -u HARNESS_KIND -u HARNESS_PREFIX -u TMUX -u TMUX_PANE \
       TMUX_TMPDIR="$(mktemp -d)" HARNESS_FLEETS_DIR="$LIVE_ROOT/fleets" HARNESS_POLLER_DIR="$LIVE_ROOT/poller" \
       HARNESS_SNAPSHOTS_DIR="$LIVE_ROOT/snapshots" bash "$HERE/$t" >/dev/null 2>&1
-  assert_ok "$t: the registered fleet's live worker is not killed" kill -0 "$DECOY_PID"
+  assert_ok "$t: the registered fleet's live worker is not killed" decoy_alive
   assert_eq "$(ls "$LIVE_ROOT/fleets")" "decoy.json" "$t: the fleet registry holds only its one original entry"
   assert_eq "$(ls "$LIVE_ROOT/decoy/proj/.harness/run")" "worker-1.pid" "$t: no worker / priority pid file was relaunched into the live fleet"
   assert_eq "$(find "$LIVE_ROOT/poller/registry" "$LIVE_ROOT/snapshots" -mindepth 1 | wc -l)" "0" "$t: nothing in the live poller registry or snapshots dir"
@@ -38,7 +38,7 @@ printf ': "${HARNESS_UNIT:=main}"\n' >> "$LIVE_ROOT/decoy/proj/.harness/config" 
 env -u HARNESS_SESSION -u HARNESS_ISSUE -u HARNESS_PRD -u HARNESS_KIND -u HARNESS_PREFIX -u TMUX -u TMUX_PANE \
     STATE_DIR="$LIVE_ROOT/decoy/proj/.harness" TMUX_TMPDIR="$(mktemp -d)" HARNESS_FLEETS_DIR="$LIVE_ROOT/fleets" \
     HARNESS_POLLER_DIR="$LIVE_ROOT/poller" HARNESS_SNAPSHOTS_DIR="$LIVE_ROOT/snapshots" bash "$HERE/test_fleet_migrate.sh" >/dev/null 2>&1
-assert_ok "test_fleet_migrate.sh run with a live fleet's STATE_DIR: that fleet's worker is not rolled" kill -0 "$DECOY_PID"
+assert_ok "test_fleet_migrate.sh run with a live fleet's STATE_DIR: that fleet's worker is not rolled" decoy_alive
 assert_eq "$(ls "$LIVE_ROOT/decoy/proj/.harness/run")" "worker-1.pid" "...and no pid file was relaunched into it"
 kill "$DECOY_PID" 2>/dev/null; wait "$DECOY_PID" 2>/dev/null
 
