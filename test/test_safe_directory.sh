@@ -19,14 +19,14 @@ A="$RUN_DIR/a dir"; B="$RUN_DIR/b"; mkdir -p "$A" "$B"
 ensure_safe "$A"; ensure_safe "$B"; ensure_safe "$A"
 assert_eq "$(cat "$GIT_CONFIG_GLOBAL")" "$BEFORE" "GIT_CONFIG_GLOBAL unchanged"
 assert_eq "$(git config --global --get-all safe.directory 2>/dev/null | wc -l | tr -d ' ')" "0" "no global safe.directory entry"
-assert_eq "$(git config --get-all safe.directory | sort | tr '\n' '|')" "$(printf '%s\n' "$A" "$B" | sort | tr '\n' '|')" "git sees both dirs, once each"
+assert_eq "$(git config --get-all safe.directory | sort | tr '\n' '|')" "$(printf '%s\n' "$(native_path "$A")" "$(native_path "$B")" | sort | tr '\n' '|')" "git sees both dirs, once each"
 assert_eq "$GIT_CONFIG_COUNT" "2" "two entries, the repeat added none"
 assert_eq "$(git config --global user.name)" "keep" "the user's own global settings still apply"
 
 echo "== a user's own GIT_CONFIG_* entries are kept =="
 out="$( unset _SAFE_BASE; _SAFE_DIRS=(); export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=u@x
   ensure_safe "$A"; git config user.email; echo "$GIT_CONFIG_COUNT"; git config --get-all safe.directory )"
-assert_eq "$out" "$(printf 'u@x\n2\n%s' "$A")" "user entry 0 kept, safe.directory appended at 1"
+assert_eq "$out" "$(printf 'u@x\n2\n%s' "$(native_path "$A")")" "user entry 0 kept, safe.directory appended at 1"
 
 echo "== lane_safe_env: the lane gets the checkout and worktree by -e =="
 CHECKOUT="$RUN_DIR/checkout"

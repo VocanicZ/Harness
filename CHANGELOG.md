@@ -12,6 +12,14 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 - `test/test_lane_tend_tick.sh` is split in two (sections 9-12 are in `test/test_lane_tend_tick_2.sh`) so each half finishes under the per-test cap on Windows, where it is slower, not hung.
 - Tests: `test/test_headless_core.py` (`test_save_survives_a_reader_that_holds_state_json_open_and_writes_it_on_the_next_chance`).
 
+### Windows: a lane's long-wait park, `harness status` PR rows and pid waits work on native Windows (#1280)
+
+- `waitlib set` parks an implementation lane by running `scripts/quota-park.sh`; it ran a bare `bash`, which on Windows is System32's WSL launcher, so every park was refused. It now resolves `bash` through `portable.resolve_argv`.
+- `harness status` listed no open-PR rows on Windows: `pr_orphan_lines` runs `python3 -I`, which drops `PYTHONUTF8` and the LF sitecustomize, so printing the orphan marker raised `UnicodeEncodeError`. It now runs with `-X utf8` and writes UTF-8 with LF. (`scripts/release.sh`'s `python3 -I` only runs on the Linux release gate and is unchanged.)
+- `portable.pid_alive` no longer reads a failed or timed-out MSYS winpid probe as "the process is dead" (a starved host made a live job look exited and fired its pid wait early). A probe MSYS answers "no such pid" still means dead.
+- `waitlib fire` retries the spec rename when Windows refuses it while another caller holds the spec open, so of several concurrent fires one still wins and the lane is resumed (the first Windows run saw none win).
+- Tests: nine Windows path/pid spelling fixes and three load-timing fixes in the lane, wait, usage, status and doctor tests; `test/test_waitlib.py`, `test/test_portable.py`, `test/test_status_orphaned.sh` pin the engine fixes.
+
 ### A parked file wait can no longer destroy the job it waits for, and a dead job wakes the issue (#1275)
 
 - A lane that parked on `waitlib set --path` with the job's output under the lane `TMPDIR`, the Claude scratchpad or its worktree lost the job when the session ended: the session reap removes all three. Nothing noticed, and the issue sat under `waiting-quota` until the deadline (about 18h of an idle fleet on #1215). `waitlib set` now refuses a parking `--path` / `--log` / `--rc-file` under those directories (nothing written, no label change) and names the way out: a durable directory plus a detached job, or `--resume inject`.

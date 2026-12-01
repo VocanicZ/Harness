@@ -92,8 +92,12 @@ def bash_exe():
     return os.environ.get("HARNESS_BASH") or shutil.which("bash") or "bash"
 
 
-def winpid_of(pid):
-    """The Windows pid behind an MSYS pid, or None when MSYS no longer knows it."""
+WINPID_UNKNOWN = object()   # winpid_probe's answer when the probe itself failed: MSYS was not asked, or did not answer
+
+
+def winpid_probe(pid):
+    """The Windows pid behind an MSYS pid; None when MSYS answered and does not know the pid (it is gone); WINPID_UNKNOWN when
+    the probe itself failed or timed out (Git's bash is spawned for it on Windows and can be starved on a loaded host, #1280)."""
     root = os.environ.get("HARNESS_PROC_ROOT")
     if root or not is_windows():
         try:
@@ -106,8 +110,16 @@ def winpid_of(pid):
         out = subprocess.run([bash, "-c", 'cat "/proc/$1/winpid"', "_", str(pid)],
                              capture_output=True, text=True, timeout=10).stdout.strip()
         return int(out) if out else None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except ValueError:
         return None
+    except (OSError, subprocess.SubprocessError):
+        return WINPID_UNKNOWN
+
+
+def winpid_of(pid):
+    """The Windows pid behind an MSYS pid, or None when MSYS no longer knows it (or could not be asked)."""
+    w = winpid_probe(pid)
+    return None if w is WINPID_UNKNOWN else w
 
 
 class _Kernel32:
@@ -160,7 +172,11 @@ def pid_alive(pid, kernel32=None):
     if pid <= 0:
         return False
     if is_windows():
-        w = winpid_of(pid)
+        w = winpid_probe(pid)
+        if w is WINPID_UNKNOWN:
+            w = winpid_probe(pid)
+        if w is WINPID_UNKNOWN:
+            return True      # #1280: an unanswered probe is not a dead process: a pid wait must not fire on a starved host
         return w is not None and win_process_alive(w, kernel32)
     try:
         os.kill(pid, 0)

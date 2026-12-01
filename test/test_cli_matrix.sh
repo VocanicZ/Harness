@@ -793,7 +793,11 @@ hl_lane(){ WD="$HL/wd-$1"; new_wd "$WD"; export FAKE_CLAUDE_DIR="$HL/fake-$1"; m
   printf '%s\n' "$@" > "$FAKE_CLAUDE_DIR/plan"; }
 # A Windows host forks ~10x slower and the matrix runs its CLIs side by side there, so a headless lane's turn can take far longer than
 # the Linux timings below (#969): every wait is scaled up. It returns as soon as its condition holds, so a green cell pays nothing.
-hl_wait(){ local t="$1" i; shift; host_is_windows && t=$(( t * 8 )); for (( i = 0; i < t * 10; i++ )); do "$@" && return 0; command sleep 0.1; done; return 1; }
+# hl_wait <seconds> <command…> — #1280: the budget is WALL CLOCK ($SECONDS, no fork), scaled 8x on Windows. It used to be <seconds> x 10 tries
+# of `sleep 0.1`, and on Git Bash those tries go by in well under half the time (#969, scripts/session/headless.sh _hl_start_tries), so a
+# 15 s wait could end after ~6 s while a native Python runner was still starting: `copilot supervisor-frozen-session` FAILed on a loaded host.
+hl_wait(){ local t="$1" end; shift; host_is_windows && t=$(( t * 8 )); end=$(( SECONDS + t ))
+  while :; do "$@" && return 0; (( SECONDS >= end )) && return 1; command sleep 0.1; done; }
 hl_alive(){ alive_any "$1"; }   # by its MSYS pid or (Windows) the native one a fake agent records (#606)
 # hl_calls <field> — that field of each turn the fake ran (argv, prompt), one JSON value per line.
 hl_calls(){ python3 -c 'import json, sys; [print(json.dumps(json.loads(l)[sys.argv[2]])) for l in open(sys.argv[1])]' \

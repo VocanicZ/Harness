@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 3600
 # test_wait_park.sh — #1066: engine-owned waits. A lane that starts a long job writes a wait spec and ends its turn; the worker tick
 # (here the same steps worker_tend runs: watchdog_session + wait_tend) resumes its session ONCE when the job exits or the deadline
 # passes. The usage limit takes the same path for every CLI. Real detached headless runners replaying fake CLIs (claude's
@@ -95,9 +96,10 @@ lane i22 claude normal normal
 GOAL=ISSUE:22 launch_agent "$S" "$WD" >/dev/null 2>&1 && rm -f "$WD/.claude/ralph-loop.local.md"
 assert_ok "the lane's first turn ends" wait_until 15 turn_is "$S" 1
 sleep 300 & SLEEPER=$!; echo "$SLEEPER" > "$FAKE_DIR/job.pid"
-python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 6 --pid "$SLEEPER" --log "$FAKE_DIR/none.log" >/dev/null
+python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 600 --pid "$SLEEPER" --log "$FAKE_DIR/none.log" >/dev/null
 tick "$S"; assert_eq "$(nturns)" "1" "before the deadline: not resumed"
-sleep 6.3; tick "$S"
+# #1280: the deadline is moved into the past, not waited for: a 6 s one had passed before a slow Windows tick even began
+spec_set "$RUN_DIR/$S.wait" deadline "$(( $(date +%s) - 1 ))"; tick "$S"
 assert_ok "past the deadline: resumed" wait_until 15 turn_is "$S" 2
 assert_ok "…naming the deadline" grep -qF "wait done: deadline passed (pid $SLEEPER" <<<"$(prompt_n 2)"
 kill "$SLEEPER" 2>/dev/null; wait "$SLEEPER" 2>/dev/null
@@ -119,7 +121,9 @@ rm -f "$FAKE_DIR/hold"
 assert_ok "the turn ends" wait_until 15 turn_is "$S" 1
 tick "$S"
 assert_ok "now it is idle: resumed once" wait_until 15 turn_is "$S" 2
-assert_ok "…naming the file" grep -qF "wait done: file $WD/.harness-task.md appeared" <<<"$(prompt_n 2)"
+# (#1280: waitlib stores os.path.abspath(path): on Windows C:\…\.harness-task.md, so compare the file on one spelling, not the raw text)
+wfile="$(grep -o 'wait done: file .* appeared' <<<"$(prompt_n 2)" | head -n1)"; wfile="${wfile#wait done: file }"; wfile="${wfile% appeared}"
+assert_eq "$(posix_path "$wfile")" "$(posix_path "$WD/.harness-task.md")" "…naming the file"
 
 echo "== 2c. a spec whose lane is gone is void; a new launch starts with none =="
 python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 600 --path "$RUN_DIR/never" >/dev/null
@@ -215,7 +219,8 @@ assert_ok "…and resumed once none stands" wait_until 15 turn_is "$S" 2
 sess_kill "$S"
 
 echo "== 3c. lanes parked together are resumed staggered, not in the same tick =="
-export HARNESS_WAIT_STAGGER_S=6   # wide: a tick on a loaded host takes seconds, and the window must outlast both
+STAG=6; host_is_windows && STAG=60   # wide: a tick on a loaded host takes seconds (on Windows, tens of them), and the window must outlast both (#1280)
+export HARNESS_WAIT_STAGGER_S=$STAG   # wide: a tick on a loaded host takes seconds, and the window must outlast both
 SA=wpk-main-i33; SB=wpk-main-i34; : > "$LOG"
 lane i33 codex limit normal; FA="$FAKE_DIR"; WA="$WD"
 GOAL=ISSUE:33 launch_agent "$SA" "$WD" >/dev/null 2>&1 && rm -f "$WD/.claude/ralph-loop.local.md"
@@ -228,7 +233,7 @@ assert_no "the first lane to tick is resumed: its park is spent" test -e "$RUN_D
 assert_ok "…the second waits for its slot: its park stands" test -s "$RUN_DIR/$SB.wait"
 assert_ok "the first lane's resume is its second turn" wait_until 15 bash -c "[[ \$(wc -l < '$FA/calls.jsonl') -ge 2 ]]"
 assert_eq "$(wc -l < "$FB/calls.jsonl" | tr -d ' ')" "1" "…the second lane has had no model call"
-for (( i = 0; i < 40; i++ )); do tick "$SB"; [[ -e "$RUN_DIR/$SB.wait" ]] || break; sleep 0.5; done
+for (( i = 0; i < 40 + STAG * 2; i++ )); do tick "$SB"; [[ -e "$RUN_DIR/$SB.wait" ]] || break; sleep 0.5; done
 assert_no "after the stagger window the second is resumed too" test -e "$RUN_DIR/$SB.wait"
 assert_ok "…as its second turn" wait_until 15 bash -c "[[ \$(wc -l < '$FB/calls.jsonl') -ge 2 ]]"
 export HARNESS_WAIT_STAGGER_S=0
@@ -250,7 +255,7 @@ sess_kill "$S"
 echo "== 4. the goal-loop hooks let a waiting lane stop =="
 HOOKDIR="$RUN_DIR/hookwd"; mkdir -p "$HOOKDIR/.claude"
 printf -- '---\niteration: 1\nmax_iterations: 10\ncompletion_promise: "DONE"\nsession_id: abc\n---\nthe task\n' > "$HOOKDIR/.claude/ralph-loop.local.md"
-hook_out(){ printf '{"cwd":"%s","session_id":"abc","last_assistant_message":"still waiting"}' "$HOOKDIR" | HARNESS_WAIT_FILE="$1" python3 "$2" 2>/dev/null; }
+hook_out(){ printf '{"cwd":"%s","session_id":"abc","last_assistant_message":"still waiting"}' "$(native_path "$HOOKDIR")" | HARNESS_WAIT_FILE="$1" python3 "$2" 2>/dev/null; }
 W="$RUN_DIR/hook.wait"; rm -f "$W" "$W.msg"
 for h in "$ROOT/scripts/goal_loop.py" "$ROOT/plugins/codex/harness-ralph/hooks/stop-hook.py" "$ROOT/plugins/claude/harness-ralph/hooks/stop-hook.py"; do
   n="${h#$ROOT/}"

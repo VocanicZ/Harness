@@ -13,7 +13,9 @@ HL="$ROOT/scripts/cli/claude_headless.py"
 S=hcs-main-i1
 LANE="$(headless_lane_dir "$S")"; mkdir -p "$LANE"
 # A live lane needs only a runner pid and a non-ended state: a sleeper stands in (its pid is ours alone).
-sleep 300 & SLP=$!
+# (#1280: outlive the test. On a slow host sections 1-2 can take over 300 s, and a stand-in that has exited makes sess_type/sess_enter
+# return 1 silently: text is lost and some is left typed.)
+sleep 3600 & SLP=$!
 cleanup(){ [[ ${SLP:-} =~ ^[0-9]+$ ]] && (( SLP > 1 )) && kill "$SLP" 2>/dev/null; tmp_cleanup; }
 trap cleanup EXIT
 echo "$SLP" > "$LANE/pid"; _hl_ident "$SLP" > "$LANE/started"
@@ -49,6 +51,7 @@ assert_eq "$(grep -cvE '^(a|b)-[0-9]+$' <<<"$got")" 0 "…and no line is merged 
 assert_no "nothing is left typed or claimed" bash -c "ls '$LANE'/typed* >/dev/null 2>&1"
 
 echo "== two type+Enter senders: Enter claims the buffer atomically =="
+assert_ok "the stand-in lane is still live before this section (#1280)" sess_live "$S"
 rm -f "$LANE/inbox.jsonl" "$LANE/typed"
 ( for i in $(seq 1 $N); do sess_type "$S" "a-$i"; sess_enter "$S"; done ) & P1=$!
 ( for i in $(seq 1 $N); do sess_type "$S" "b-$i"; sess_enter "$S"; done ) & P2=$!

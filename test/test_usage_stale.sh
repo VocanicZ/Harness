@@ -111,7 +111,11 @@ assert_eq "$(claude_limit_usage | cut -f1 | tr '\n' ' ')" "" "no registry: only 
 # cygpath standing in for the mount table: /msys/sibling is FLEETS_SIB's native spelling.
 reset_state
 mkdir -p "$HARNESS_FLEETS_DIR"
-printf '#!/usr/bin/env bash\ncase "$2" in /msys/sibling) printf "%%s\\n" "%s";; *) printf "%%s\\n" "$2";; esac\n' "$FLEETS_SIB" > "$RUN_DIR/fake-cygpath"
+# (#1280: on Windows FLEETS_SIB is itself an MSYS spelling (/c/…), so the fake prints its native_path; any other argument goes
+# to the real cygpath when there is one)
+REALCYG="$(command -v cygpath 2>/dev/null || true)"
+printf '#!/usr/bin/env bash\ncase "$2" in /msys/sibling) printf "%%s\\n" "%s";; *) if [ -n "%s" ]; then exec "%s" "$@"; fi; printf "%%s\\n" "$2";; esac\n' \
+  "$(native_path "$FLEETS_SIB")" "$REALCYG" "$REALCYG" > "$RUN_DIR/fake-cygpath"
 chmod +x "$RUN_DIR/fake-cygpath"
 printf '{"prefix":"sib","project":"/p/sib","run_dir":"/msys/sibling"}' > "$HARNESS_FLEETS_DIR/sib.json"
 drop "$FLEETS_SIB/usage" main 77 60

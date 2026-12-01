@@ -153,6 +153,28 @@ def main():
             check(portable.winpid_of(42) == 777, "[windows] winpid_of asks bash for /proc/<pid>/winpid")
             check(portable.winpid_of(43) is None, "[windows] … and gets None for a pid MSYS does not know")
 
+    # ---- #1280: a probe that fails or times out is UNKNOWN, not "dead": a pid wait must not fire because Git's bash was starved
+    if not REAL_WINDOWS:
+        calls = []
+        real_run = portable.subprocess.run
+
+        def starved(*a, **kw):
+            calls.append(a)
+            raise subprocess.TimeoutExpired(a[0], 10)
+        k2 = type("K", (), {"open": lambda s, w: ("h", 0), "exit_code": lambda s, h: 259, "close": lambda s, h: None})()
+        with env(HARNESS_PLATFORM="windows", HARNESS_PROC_ROOT=None, HARNESS_BASH=fakebash):
+            portable.subprocess.run = starved
+            try:
+                check(portable.winpid_of(42) is None, "[windows] winpid_of keeps its None for a probe that timed out")
+                del calls[:]
+                check(portable.pid_alive(42, k2), "[windows] a timed-out winpid probe is not a dead process (#1280)")
+                check(len(calls) == 2, f"[windows] … the probe is tried twice before it is given up on ({len(calls)})")
+                portable.subprocess.run = lambda *a, **kw: (_ for _ in ()).throw(OSError("no bash"))
+                check(portable.pid_alive(42, k2), "[windows] a probe that cannot start is not a dead process either")
+            finally:
+                portable.subprocess.run = real_run
+            check(not portable.pid_alive(43, k2), "[windows] … while a probe that ANSWERS 'no such pid' still means dead")
+
     # ---- bash_exe (#609): never the bare name when a bash can be found on PATH (on Windows the bare name is WSL's)
     bindir = os.path.join(tmp, "bashbin"); os.makedirs(bindir)
     fakebash = os.path.join(tmp, "fakebash")   # (#686: only the POSIX branch above makes the file; the name is all these cells need)

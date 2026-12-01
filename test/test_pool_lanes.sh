@@ -509,7 +509,9 @@ git(){ case "$*" in
        esac; return 0; }
 ensure_safe(){ :; }
 worker_tick W1; assert_eq "$?" "0" "checkout cloned, then the lane was claimed + spawned"
-assert_ok "cloned HARNESS_REPO into HARNESS_CHECKOUT" grep -qx "git clone -q https://github.com/acme/widget.git $HARNESS_CHECKOUT" "$CALLS"
+# (#1280: on Windows ensure_checkout prepends win_clone_args (-c core.longpaths=true …, #1113): build the exact line it records)
+cfg8b=(); mapfile -t cfg8b < <(win_clone_args); want8b="git ${cfg8b[*]:+${cfg8b[*]} }clone -q https://github.com/acme/widget.git $HARNESS_CHECKOUT"
+assert_ok "cloned HARNESS_REPO into HARNESS_CHECKOUT" grep -qxF "$want8b" "$CALLS"
 assert_eq "$(launches)" "1" "the lane launched"
 
 echo "=== 8c. a checkout that cannot be cloned holds with ONE log line and sleeps — never spins (#539) ==="

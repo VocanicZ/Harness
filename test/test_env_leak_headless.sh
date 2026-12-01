@@ -151,8 +151,9 @@ CCLEAK='^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_[A-Z0-9_]*)='
 ccleaks(){ grep -E "$CCLEAK" | grep -vxF CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000; }
 lane ig
 SG=fleetg-main-i7
+CFGV="$(native_path /cfg)"   # #1280: Git Bash rewrites a bare /cfg to C:/Program Files/Git/cfg for a native program; compare against that spelling
 (
-  export CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=1 CLAUDE_CODE_SESSION_ID=x CLAUDE_EFFORT=medium CLAUDE_PID=123 CLAUDE_CONFIG_DIR=/cfg
+  export CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=1 CLAUDE_CODE_SESSION_ID=x CLAUDE_EFFORT=medium CLAUDE_PID=123 CLAUDE_CONFIG_DIR="$CFGV"
   export CLAUDE_CODE_MESSAGING_TOKEN=secret CLAUDE_CODE_AUTO_COMPACT_WINDOW=777777
   export HARNESS_SESS_PREFIX=fleetg
   GOAL=ISSUE:7 MAXITER=10 PROMISE="ISSUE 7 DONE" launch_agent "$SG" "$WD" >/dev/null 2>&1
@@ -162,10 +163,10 @@ assert_ok "its turn runs" wait_until 20 turn_ended "$SG" 1
 EG="$(turn_env ig)"; RG="$(runner_env "$SG")"
 assert_ok "the turn recorded its environment" test -n "$EG"
 assert_eq "$(ccleaks <<<"$EG" | grep -c .)" 0 "the turn's environment holds none of them"
-assert_ok "…and keeps CLAUDE_CONFIG_DIR" env_has EG "CLAUDE_CONFIG_DIR=/cfg"
+assert_ok "…and keeps CLAUDE_CONFIG_DIR" env_has EG "CLAUDE_CONFIG_DIR=$CFGV"
 if have_proc; then
   assert_eq "$(ccleaks <<<"$RG" | grep -c .)" 0 "the runner's environ holds none of them"
-  assert_ok "…and keeps CLAUDE_CONFIG_DIR" env_has RG "CLAUDE_CONFIG_DIR=/cfg"
+  assert_ok "…and keeps CLAUDE_CONFIG_DIR" env_has RG "CLAUDE_CONFIG_DIR=$CFGV"
 fi
 
 echo "== launching a lane leaves the caller's scope alone (#558) =="

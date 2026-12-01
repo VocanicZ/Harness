@@ -90,8 +90,9 @@ winsma_report(){ [[ -n "${HARNESS_WINDOWS_HOST:-}" ]] || return 0
 # of this fleet ending `-i<N>` for that issue. An empty <open-issue-json> (gh failed) marks nothing. A review-opened PR (suite logs) that nobody owns used to sit open for days
 # (#1103): it now shows up here. Pure: reads its arguments only, so a test feeds it canned JSON.
 pr_orphan_lines(){
-  python3 -I -c '
+  python3 -I -X utf8 -c '
 import json, re, sys
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")   # #1280: -I drops PYTHONUTF8 and the pylf sitecustomize: UTF-8 and LF by hand
 prs, sessions = json.loads(sys.argv[1] or "[]"), sys.argv[3].split()
 unknown = not sys.argv[2].strip()   # gh could not list the issues: never call a PR orphaned on a guess
 open_n = {i["number"] for i in json.loads(sys.argv[2] or "[]")}

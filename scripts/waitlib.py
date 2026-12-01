@@ -354,7 +354,8 @@ def do_park(path, spec):
     write_spec(path, spec)
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota-park.sh")
     try:
-        r = subprocess.run(["bash", script, str(issue), slug, str(int(wake_at(spec))), spec.get("what", "")],
+        r = subprocess.run(portable.resolve_argv(["bash", script, str(issue), slug, str(int(wake_at(spec))), spec.get("what", "")]),
+                           # never the bare `bash`: System32's WSL launcher on Windows (#1109, #1280)
                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
     except OSError as e:
         r = subprocess.CompletedProcess([], 1, "", f"cannot run {script}: {e}")
@@ -485,9 +486,19 @@ def cmd_fire(a):
             return 1
         reason = ev["reason"]
     taken = f"{path}.fired.{os.getpid()}"
-    try:
-        os.rename(path, taken)   # one winner: a second caller finds no spec
-    except OSError:
+    for _ in range(100):
+        try:
+            os.rename(path, taken)   # one winner: a second caller finds no spec
+            break
+        except PermissionError:
+            # #1280: Windows refuses the rename while another caller holds the spec open to read it, and every concurrent caller
+            # then gave up (no winner: the lane was never resumed). The spec is still there: try again; a missing one is the loss.
+            if not os.path.exists(path):
+                return 2
+            time.sleep(0.05)
+        except OSError:
+            return 2
+    else:
         return 2
     try:
         os.unlink(taken)

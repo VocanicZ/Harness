@@ -149,6 +149,9 @@ echo "== #1144: doctor warns when the tmux server's global env holds the Claude 
 # transcript, no usage in session_end. Silent on a clean server and when no server runs; --fix unsets them.
 # A `tmux` function models the server's global environment (a file: one NAME=value per line); no real tmux.
 export HARNESS_SESSION_BACKEND=tmux
+# (#1280: this section models a tmux server, which only exists off Windows; on Windows doctor_windows counts the tmux backend itself
+# as a problem — "NOT SUPPORTED on Windows" — so the healthy-exit assertions below would fail for a reason that is not under test)
+_PLAT_WAS="${HARNESS_PLATFORM-__unset__}"; export HARNESS_PLATFORM=linux
 rm -rf "$HARNESS_HOME"; export HARNESS_HOME="$(mktemp -d)"; export HARNESS_FLEETS_DIR="$HARNESS_HOME/fleets"; rm -f "$RUN_DIR"/*.pid
 GENV="$(mktemp)"; rm -f "$GENV"   # absent = no server running
 tmux(){ case "$1 $2" in
@@ -178,5 +181,6 @@ assert_eq "$(grep -c '^SOME_GLOBAL=keep$' "$GENV")" 1 "…and nothing else"
 DOCTOR_FIX=0; OUT="$(doctor_main 2>&1)"; rc=$?
 assert_eq "$rc" 0 "after --fix: healthy again"
 unset -f tmux; rm -f "$GENV"
+if [[ "$_PLAT_WAS" == __unset__ ]]; then unset HARNESS_PLATFORM; else export HARNESS_PLATFORM="$_PLAT_WAS"; fi
 
 finish
