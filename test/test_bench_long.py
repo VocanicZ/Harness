@@ -82,7 +82,9 @@ def test_the_reference_is_the_seed_plus_the_seven_commands():
 
 def test_the_hidden_tests_pass_on_the_reference_and_fail_on_the_seed_for_the_new_commands():
     ref = grade(os.path.join(LONG, "reference"))
-    assert ref["failed"] == 0 and ref["total"] >= 80 and ref["details"]["install"] == "pip", ref["details"].get("error")
+    why = (ref["details"].get("install"), ref["details"].get("error"),
+           [(t["id"], t.get("message", "")[:300]) for t in ref["details"]["tests"] if t["status"] != "passed"][:5])   # #1281: say what failed
+    assert ref["failed"] == 0 and ref["total"] >= 80 and ref["details"]["install"] == "pip", why
     assert ref["fuzz"]["fuzz_divergences"] == 0 and ref["fuzz"]["fuzz_cases"] == 30
     seed = grade(os.path.join(LONG, "seed"))
     failed = {t["id"].split(".")[0] for t in seed["details"]["tests"] if t["status"] != "passed"}

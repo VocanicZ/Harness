@@ -22,7 +22,9 @@ def run_cli(argv, files=None):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         p = subprocess.run(cli_argv() + list(argv), cwd=folder, env=env, capture_output=True, timeout=60)
         after = {n: open(os.path.join(folder, n), "rb").read() for n in sorted(os.listdir(folder))}
-        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"), after
+        # The brief does not pin a line ending, and a text-mode stdout on native Windows writes CRLF (#1281): either is right.
+        return (p.returncode, p.stdout.decode("utf-8", "replace").replace("\r\n", "\n"),
+                p.stderr.decode("utf-8", "replace").replace("\r\n", "\n"), after)
 
 
 def case_test(case):
