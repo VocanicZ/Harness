@@ -79,6 +79,8 @@ SEED = 621
 CASES = 1000
 CAP_S = 600
 RUN_TIMEOUT = 20            # one command of a case
+REFERENCE_TIMEOUT = 120      # one command of the reference (#1281): its own limit, generous, never the arm's
+REFERENCE_CASE_S = 600      # all the commands of one reference case
 CASE_S = 90                 # all the commands of one case, then the rest count as timed out
 WORKERS = 4
 CHUNK = 16
@@ -1221,8 +1223,9 @@ def generate(n=CASES, seed=SEED):
 
 # --- running a case ----------------------------------------------------------------------------
 class Clock:
-    def __init__(self, seconds):
+    def __init__(self, seconds, each=None):
         self.deadline = time.monotonic() + seconds
+        self.each = each                # the limit of one command; RUN_TIMEOUT when None
 
     def left(self):
         return self.deadline - time.monotonic()
@@ -1241,7 +1244,7 @@ def cli(cmd, env, work, argv, closed=False, clock=None):
         out = pipe
     try:
         p = subprocess.run(cmd + argv, cwd=work, env=env, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                           timeout=min(RUN_TIMEOUT, left))
+                           timeout=min(clock.each if clock and clock.each else RUN_TIMEOUT, left))
         return {"exit": p.returncode, "stdout": (p.stdout or b"").decode("utf-8", "backslashreplace"),
                 "stderr_empty": not p.stderr.strip(), "stderr": p.stderr.decode("utf-8", "backslashreplace")[-300:]}
     except subprocess.TimeoutExpired:
@@ -1702,7 +1705,11 @@ def run(cmd, env=None, cases=CASES, cap_s=CAP_S, reference=None):
     todo = planned[:cases]
 
     def both(case):
-        ref = run_case(ref_cmd, ref_env, case)              # a failure here is the fuzz's own bug: let it show
+        ref = run_case(ref_cmd, ref_env, case, Clock(REFERENCE_CASE_S, REFERENCE_TIMEOUT))   # a failure here is the fuzz's own bug: let it show
+        for r_ in ref:                                      # #1281: the oracle's timeout is no answer, and must not match an arm's
+            if r_["exit"] in ("timeout", "oserror"):
+                raise SystemExit("fuzz.py: the reference itself ended in %s on case %s (%s): the oracle failed, not the arm"
+                                 % (r_["exit"], case["id"], r_["stderr"][:120]))
         try:
             arm = run_case(cmd, env, case)
         except Exception as exc:                            # whatever the arm did that the harness cannot read

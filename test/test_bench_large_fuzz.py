@@ -217,6 +217,24 @@ def test_a_command_that_hangs_or_is_missing_is_a_divergence_not_a_crash():
     assert gone["fuzz_divergences"] == 3 and gone["fuzz_examples"][0]["arm"]["exit"] == "oserror", gone
 
 
+def test_a_reference_that_times_out_or_is_missing_is_a_fuzz_error_not_agreement():   # #1281
+    """The oracle's own timeout used to canon() equal to a hanging arm's, so a slow host scored every case as agreement."""
+    hang = ([sys.executable, "-c", "import time; time.sleep(30)"], env_for(REF))
+    saved = fuzz.RUN_TIMEOUT, fuzz.REFERENCE_TIMEOUT
+    fuzz.RUN_TIMEOUT = fuzz.REFERENCE_TIMEOUT = 1
+    try:
+        for ref, what in ((hang, "timeout"), ((["/no/such/tallybook"], env_for(REF)), "oserror")):
+            try:
+                fuzz.run(hang[0], env_for(REF), cases=2, reference=ref)
+            except SystemExit as exc:
+                assert "the reference itself" in str(exc), exc
+            else:
+                raise AssertionError("a reference that ended in %s was scored as a comparison" % what)
+    finally:
+        fuzz.RUN_TIMEOUT, fuzz.REFERENCE_TIMEOUT = saved
+    assert fuzz.REFERENCE_TIMEOUT > fuzz.RUN_TIMEOUT, "the oracle has its own, more generous, limit"
+
+
 def test_a_server_that_never_announces_is_a_divergence_not_a_hang():
     cases = [c for c in fuzz.generate(60) if c["kind"] == "api"][:1]
     assert cases

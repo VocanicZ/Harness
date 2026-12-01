@@ -42,6 +42,7 @@ import argparse, json, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import portable  # resolve_argv: a stub or shim gh on a native Windows PATH is found, as a shell would (#686, #1281)
 import tier
 
 BLOCKING, NON_BLOCKING = "blocking", "non-blocking"
@@ -227,7 +228,7 @@ def create(p, slug, label):
         fh.write(p["issue"])
         path = fh.name
     try:
-        r = subprocess.run(["gh", "issue", "create", "-R", slug, "--title", p["title"], "--body-file", path, "--label", label],
+        r = subprocess.run(portable.resolve_argv(["gh", "issue", "create", "-R", slug, "--title", p["title"], "--body-file", path, "--label", label]),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     finally:
         os.unlink(path)

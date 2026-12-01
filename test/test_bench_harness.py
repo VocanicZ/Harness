@@ -625,6 +625,48 @@ def test_session_prefix_is_per_run_and_the_env_scrub_units():
     assert env["PATH"].startswith("/e/bin" + os.pathsep)
 
 
+def test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows():   # #1281
+    """On native Windows os.kill(pid, 0) is GenerateConsoleCtrlEvent: with no shared console (sshd) it raises for every pid, so
+    a live fleet read as dead and the front door was nudged and the fleet restarted for nothing. The probe is the engine's own
+    (portable.pid_alive: an MSYS pid through /proc/<pid>/winpid), and a native pid (the fake engine's Popen.pid) counts too."""
+    import shutil, tempfile
+    fake = types.SimpleNamespace(is_windows=lambda: True, winpid_of=lambda pid: {4242: 7000}.get(pid),
+                                 win_process_alive=lambda w, k=None: w in (7000, 5555))
+    fake.pid_alive = lambda pid, k=None: (lambda w: w is not None and fake.win_process_alive(w))(fake.winpid_of(pid))
+    d = tempfile.mkdtemp()
+    ctx = types.SimpleNamespace(repo="o/bench-x-harness", clone=os.path.join(d, "clone"), log=lambda m: None)
+    f = harness_arm.Fleet(ctx, 1, "/e/bin/harness")
+    os.makedirs(os.path.join(f.state, "run"))
+    for name, pid in (("a", 4242), ("b", 5555), ("c", 9999)):   # MSYS pid, native pid, a pid nothing runs under
+        with open(os.path.join(f.state, "run", name + ".pid"), "w") as fh:
+            fh.write(str(pid))
+    def no_console(pid, sig):
+        raise OSError("GenerateConsoleCtrlEvent: no console")
+    saved = armlib._portable, os.kill
+    armlib._portable, os.kill = (lambda: fake), no_console
+    try:
+        assert f.live_pids() == [4242, 5555], f.live_pids()
+    finally:
+        armlib._portable, os.kill = saved
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling():   # #1281
+    import ntpath, shlex
+    class WinOs:   # the module's `os` with ntpath behind os.path and ";" as the separator, as on native Windows
+        path, pathsep = ntpath, ";"
+        def __getattr__(self, k): return getattr(os, k)
+    saved_os, saved_split = harness_arm.os, armlib.split_cmd
+    harness_arm.os = WinOs()
+    armlib.split_cmd = lambda cmd: shlex.split(cmd.replace("\\", "/"))   # what split_cmd does on Windows
+    try:
+        ctx = types.SimpleNamespace(repo="o/bench-x-harness", clone="/tmp/w/clone", log=lambda m: None)
+        env = harness_arm.Fleet(ctx, 1, "C:\\hx\\fake\\bin\\harness").env({"PATH": "C:\\Windows"})
+    finally:
+        harness_arm.os, armlib.split_cmd = saved_os, saved_split
+    assert env["PATH"].split(";")[0] == "C:\\hx\\fake\\bin", env["PATH"]
+
+
 def test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise():
     spec3 = importlib.util.spec_from_file_location("harness3_arm", os.path.join(tb.ROOT, "bench", "arms", "harness-3.py"))
     h3 = importlib.util.module_from_spec(spec3)

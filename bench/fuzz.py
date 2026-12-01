@@ -52,6 +52,7 @@ SEED = 620
 CASES = 1000
 CAP_S = 300
 RUN_TIMEOUT = 20
+REFERENCE_TIMEOUT = 120      # the oracle's own limit (#1281): generous, and never the arm's, so a slow host does not time both out
 WORKERS = 4
 CHUNK = 16
 MAX_EXAMPLES = 10
@@ -110,7 +111,7 @@ def line_list(data):
     return [x for x in re.split(r"\r\n|\r|\n", data.decode("utf-8", "backslashreplace")) if x]
 
 
-def run_one(cmd, env, case):
+def run_one(cmd, env, case, timeout=None):
     work = tempfile.mkdtemp(prefix="fuzz-")
     try:
         path = os.path.join(work, LEDGER)
@@ -127,7 +128,7 @@ def run_one(cmd, env, case):
         try:
             p = subprocess.run(cmd + case["argv"], cwd=work, env=env, input=stdin, stdout=out,
                                stderr=subprocess.PIPE, stdin=None if stdin is not None else subprocess.DEVNULL,
-                               timeout=RUN_TIMEOUT)
+                               timeout=RUN_TIMEOUT if timeout is None else timeout)
             res = {"exit": p.returncode, "stdout": (p.stdout or b"").decode("utf-8", "backslashreplace"),
                    "stderr_empty": not p.stderr.strip(), "stderr": p.stderr.decode("utf-8", "backslashreplace")[-300:]}
         except subprocess.TimeoutExpired:
@@ -263,6 +264,15 @@ def features(case):
     return found or {"command:%s" % (argv[0] if argv else "none")}
 
 
+def reference_failed(case, ref):
+    """#1281: the oracle's own timeout or OS error is no answer: scored as one, a slow host made it equal to a hanging arm's
+    and every case read as agreement. It is the fuzz's own failure (the grader reports it as `fuzz_error`)."""
+    if ref["exit"] in ("timeout", "oserror"):
+        raise SystemExit("fuzz.py: the reference itself ended in %s on case %s (%s): the oracle failed, not the arm"
+                         % (ref["exit"], case["id"], ref["stderr"][:120]))
+    return ref
+
+
 def execute(planned, cmd, env, reference, cap_s):
     """Run `planned` cases through the reference and `cmd`: ([(signature, example, (features, difference))] for each case
     where they disagree, how many cases ran, {feature: cases that have it} over all that ran)."""
@@ -275,7 +285,7 @@ def execute(planned, cmd, env, reference, cap_s):
             if ran and time.monotonic() > deadline:
                 break
             chunk = planned[at:at + CHUNK]
-            both = list(pool.map(lambda c: (run_one(ref_cmd, ref_env, c), run_one(cmd, env, c)), chunk))
+            both = list(pool.map(lambda c: (reference_failed(c, run_one(ref_cmd, ref_env, c, REFERENCE_TIMEOUT)), run_one(cmd, env, c)), chunk))
             for case, (ref, arm) in zip(chunk, both):
                 ran += 1
                 feats = features(case)
