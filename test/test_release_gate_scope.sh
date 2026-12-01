@@ -145,6 +145,41 @@ assert_eq "$rc" 3 "rtdd not on PATH is an environment failure"
 assert_eq "$(nrun)" 0 "and run.sh is not called as a fallback"
 assert_ok "it says rtdd is missing" grep -qF 'rtdd is not on PATH' "$T/rel.err"
 
+# ── #1278: native Windows python prints "\r\n"; the selection must survive it ──
+# A python3 shim that ends every line with CR (what the winsma engine's python3 does) goes first on PATH for one release run.
+SHIM="$T/crlf"; mkdir -p "$SHIM"; REALPY="$(command -v python3)"
+printf '#!/usr/bin/env bash\n"%s" "$@" | sed '"'"'s/$/\\r/'"'"'\nexit "${PIPESTATUS[0]}"\n' "$REALPY" > "$SHIM/python3"; chmod +x "$SHIM/python3"
+relcr(){ ( cd "$1" && PATH="$SHIM:$PATH" bash "$RELEASE" "${@:2}" ); }
+fresh; R="$(repo crlf)"; gc "$R" tag -a v0.1.0 -m v0.1.0; gc "$R" push -q origin v0.1.0; commit "$R" "fix: mend y"
+relcr "$R" 2>"$T/rel.err" >/dev/null; rc=$?
+assert_eq "$rc" 0 "CRLF python: a patch release is cut"
+assert_eq "$(calls)" "[test_a.sh test_b.sh]" "CRLF python: run.sh still gets the Round 1+2 test files by name"
+assert_ok "CRLF python: the gate counts the 2 files it ran" grep -qF '(2 test files)' "$T/rel.err"
+# red run.sh under the shim: exit 4, no tag, nothing published
+fresh; R="$(repo crlfred)"; gc "$R" tag -a v0.1.0 -m v0.1.0; gc "$R" push -q origin v0.1.0; commit "$R" "fix: mend y"
+printf '#!/usr/bin/env bash\necho "[$*]" >> "%s/run.calls"\nexit 1\n' "$T" > "$R/test/run.sh"; commit "$R" "chore: red run.sh"
+relcr "$R" 2>"$T/rel.err" >/dev/null; rc=$?
+assert_eq "$rc" 4 "CRLF python: a red run.sh refuses with the gate exit code"
+assert_eq "$(git -C "$R.git" tag -l 'v0.1.[1-9]')" "" "CRLF python: no pushed tag"
+assert_eq "$(git -C "$R" tag -l 'v0.1.[1-9]')" "" "CRLF python: no local tag"
+assert_no "CRLF python: nothing published" grep -q '^release create' "$GH_LOG"
+
+# ── #1278: fail closed — an existing test file rtdd names, which the gate cannot map, refuses (3), never silently drops ──
+fresh; R="$(repo unmappable)"; gc "$R" tag -a v0.1.0 -m v0.1.0; gc "$R" push -q origin v0.1.0; commit "$R" "fix: mend y"
+printf '1 ./test/test_a.sh\n2 test/test_b.sh\n' > "$R/rtdd.files"; commit "$R" "chore: odd spelling"
+rel "$R" 2>"$T/rel.err" >/dev/null; rc=$?
+assert_eq "$rc" 3 "an existing test file the gate cannot map refuses with 3 (safe to re-run)"
+assert_ok "stderr names the file" grep -qF './test/test_a.sh' "$T/rel.err"
+assert_eq "$(nrun)" 0 "run.sh is not called"
+assert_eq "$(git -C "$R.git" tag -l 'v0.1.[1-9]')" "" "no tag pushed"
+assert_no "nothing published" grep -q '^release create' "$GH_LOG"
+# a name that is absent from the tree (a test <rev> deleted), a helper and a smoke stay legitimate drops
+fresh; R="$(repo droppable)"; gc "$R" tag -a v0.1.0 -m v0.1.0; gc "$R" push -q origin v0.1.0; commit "$R" "fix: mend y"
+printf '1 test/test_a.sh\n2 test/test_gone.sh\n2 test/helpers.sh\n2 test/smoke/fleet_smoke.sh\n' > "$R/rtdd.files"; commit "$R" "chore: deleted test named"
+rel "$R" 2>/dev/null >/dev/null; rc=$?
+assert_eq "$rc" 0 "a deleted test, a helper and a smoke are dropped without refusing"
+assert_eq "$(calls)" "[test_a.sh]" "only the existing test runs"
+
 # ── the script itself never runs the suite bare ──
 assert_no "release.sh has no argument-less test/run.sh call" grep -qE 'bash test/run\.sh *\)' "$RELEASE"
 finish
