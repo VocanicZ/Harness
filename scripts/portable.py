@@ -163,6 +163,91 @@ def pid_namespace():
         return None
 
 
+def proc_root():
+    return os.environ.get("HARNESS_PROC_ROOT") or "/proc"
+
+
+def _stat_fields(pid, root=None):
+    """The fields of /proc/<pid>/stat after the command name (field 3 on), or None."""
+    try:
+        with open(os.path.join(root or proc_root(), str(pid), "stat"), encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data[data.rfind(")") + 1:].split() if ")" in data else None
+
+
+def proc_start(pid, root=None):
+    """#1291: the start time (clock ticks since boot, /proc/<pid>/stat field 22) of <pid>: what tells a process from a later one that got
+    its number. The same value in every pid namespace and on the host. None where there is no /proc (Windows, macOS) or no such process."""
+    f = _stat_fields(pid, root)
+    try:
+        return int(f[19]) if f and len(f) > 19 else None
+    except ValueError:
+        return None
+
+
+def pidns_init_start(root=None):
+    """#1291: the start time of the init (pid 1) of the pid namespace this process runs in — recorded next to `pidns`, because a namespace
+    inode is reused by a later namespace and an inode alone cannot say whose it is. None when /proc is not this namespace's (a lane
+    that did not remount it would read the HOST's init and mislead the check), or unreadable."""
+    root = root or proc_root()
+    try:
+        if os.readlink(os.path.join(root, "1", "ns", "pid")) != pid_namespace():
+            return None
+    except OSError:
+        return None
+    return proc_start(1, root)
+
+
+def pidns_state(ns, init_start=None, root=None):
+    """#1291: is the pid namespace <ns> ("pid:[inode]") still up, as the host sees it? "gone": no process is in it (a namespace with no
+    process is gone: its init was the last to leave). "alive": its init (the member whose pid there is 1) is up and, when <init_start>
+    was recorded, started then. "gone" also when that init started at another time: the inode belongs to a LATER namespace (inodes are
+    reused). "unknown" otherwise (no /proc to read, the init not readable, an inode with members but no recorded start): never a reason
+    to call a producer gone."""
+    root = root or proc_root()
+    try:
+        names = [n for n in os.listdir(root) if n.isdigit()]
+    except OSError:
+        return "unknown"
+    members, init = 0, None
+    for n in names:
+        try:
+            if os.readlink(os.path.join(root, n, "ns", "pid")) != ns:
+                continue
+        except OSError:
+            continue
+        members += 1
+        try:
+            with open(os.path.join(root, n, "status"), encoding="utf-8", errors="replace") as f:
+                nspid = next((l.split()[1:] for l in f if l.startswith("NSpid:")), [])
+        except OSError:
+            continue
+        if nspid and nspid[-1] == "1":
+            init = n
+    if not members:
+        return "gone"
+    if init is None:
+        return "unknown"
+    if init_start is None:
+        return "unknown"
+    st = proc_start(init, root)
+    if st is None:
+        return "unknown"
+    return "alive" if st == init_start else "gone"
+
+
+def proc_environ(pid, root=None):
+    """#1291: the exec-time environment of <pid> as a list of b"K=V" entries, or None when it cannot be read (no /proc, no such process,
+    not ours)."""
+    try:
+        with open(os.path.join(root or proc_root(), str(pid), "environ"), "rb") as f:
+            return f.read().split(b"\0")
+    except OSError:
+        return None
+
+
 def pid_alive(pid, kernel32=None):
     """True iff <pid> (as the engine records it: an MSYS pid on Windows) is a live process."""
     try:

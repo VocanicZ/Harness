@@ -21,6 +21,10 @@ The spec is one JSON file, $HARNESS_WAIT_FILE (the engine puts it in the lane's 
                       in the winsma queue (the engine asks the host); --limit: the usage limit has cleared (a --deadline-s that ends
                       before --until is refused, #1100: omit it and the park waits for the reset). A --path wait is done early, "producer gone"
                       (#1275), when its file's parent directory no longer exists or the --producer-pid is dead with no file.
+  waitlib.py spawn --log F [--rc-file R] [--done F] [--timeout-s N] [--env K=V]… -- <command…>
+                      (#1291) ask the ENGINE to start <command> on the host, outside this session: the one way a job survives the
+                      park (a `setsid`/`nohup` job dies with the session: the engine's end-of-session sweep kills it). Prints the
+                      job id once the engine has started it; then `set --path <done or rc file> --producer-job <id>`.
   waitlib.py check [--file F]      JSON: {"done", "reason", "rc", "tail", "what"}; exit 0 done, 1 pending, 2 no spec,
                                    3 the condition is the engine's to judge (winsma, limit)
   waitlib.py fire  [--file F] [--satisfied REASON]
@@ -82,6 +86,22 @@ def foreign_pidns(spec):
     specs, Windows, macOS) is judged as before."""
     ns = spec.get("pidns")
     return bool(ns) and ns != own_pidns()
+
+
+def proc_root():
+    return portable.proc_root()
+
+
+def proc_start(pid, root=None):
+    return portable.proc_start(pid, root)
+
+
+def pidns_init_start(root=None):
+    return portable.pidns_init_start(root)
+
+
+def pidns_state(ns, init_start=None, root=None):
+    return portable.pidns_state(ns, init_start, root)
 
 
 def spec_pid_alive(spec):
@@ -166,7 +186,10 @@ def condition_text(spec):
 def producer_gone(spec):
     """#1275: why a `file` wait can never be satisfied, or "". The job that writes the file lived under the session that parked
     (its directory is removed with the session, its process dies with it): (a) the watched file's parent directory no longer
-    exists; (b) the producer pid recorded by `set --producer-pid` is dead. A pid from another pid namespace (#1228) is not judged."""
+    exists; (b) the producer pid recorded by `set --producer-pid` / `--producer-job` is dead (for a job the engine started, #1291: judged
+    with its start time, so a reused pid is not mistaken for it); (c) #1291: the producer was recorded in another pid namespace than this
+    process's (a lane under `bwrap --unshare-pid`, read on the host) and that namespace is gone — its init's start time is what tells it
+    from a later namespace that got the same inode."""
     p = spec.get("path")
     if not p:
         return ""
@@ -174,8 +197,17 @@ def producer_gone(spec):
     if parent and not os.path.isdir(parent):
         return f"producer gone: {parent} no longer exists, so {p} can never appear"
     pid = spec.get("producer_pid")
-    if isinstance(pid, int) and pid > 1 and not foreign_pidns(spec) and not pid_alive(pid):
+    if not (isinstance(pid, int) and pid > 1):
+        return ""
+    if foreign_pidns(spec):
+        if pidns_state(spec["pidns"], spec.get("pidns_init_start")) == "gone":
+            return f"producer gone: its pid namespace {spec['pidns']} (pid {pid}) is gone and {p} did not appear"
+        return ""
+    if not pid_alive(pid):
         return f"producer gone: pid {pid} is dead and {p} did not appear"
+    start = spec.get("producer_start")
+    if isinstance(start, int) and proc_start(pid) not in (None, start):
+        return f"producer gone: pid {pid} is a different process now (it started at another time) and {p} did not appear"
     return ""
 
 
@@ -341,8 +373,33 @@ def refuse_reaped(spec, a):
                 sys.exit(f"waitlib set: {flag} {p} is under {what} ({d}), which is removed when this session ends, and this wait parks the "
                          f"lane (ends the session): the job and its rc file would be deleted with it and nothing would ever wake the issue "
                          f"(#1275). Put the job, its log and its rc file somewhere that outlives the session (a $RUN_DIR-owned or other durable "
-                         f"directory, not $TMPDIR, the scratchpad or the worktree), start it detached (`setsid`/`nohup`), and pass its pid with "
-                         f"--producer-pid; or keep your slot with --resume inject.")
+                         f"directory, not $TMPDIR, the scratchpad or the worktree) and start the job with `harness-wait spawn --log F --rc-file R "
+                         f"--done F -- <command…>` (the ENGINE starts it on the host: a plain `setsid`/`nohup` job is not enough, the engine's "
+                         f"end-of-session sweep kills it, #1291), then pass `--producer-job <id>`; or keep your slot with --resume inject.")
+
+
+def session_pid(pid):
+    """#1291: does <pid> carry THIS session's HARNESS_SESSION in its environment (the engine's end-of-session sweep kills every such
+    process, proc_sweep_session)? False when this is no session, or the environment cannot be read."""
+    sess = os.environ.get("HARNESS_SESSION", "")
+    if not sess or not isinstance(pid, int) or pid <= 1:
+        return False
+    env = portable.proc_environ(pid)
+    return env is not None and f"HARNESS_SESSION={sess}".encode() in env
+
+
+def refuse_session_producer(spec):
+    """#1291: a parking file wait whose --producer-pid is a process of this very session is a job the park kills: the engine ends the
+    session by killing every process that carries its HARNESS_SESSION (a `setsid`/`nohup` job inherits it) and the pane's whole process
+    tree (a job orphaned inside the lane's pid namespace is re-parented to its init, which is in that tree)."""
+    pid = spec.get("producer_pid")
+    if session_pid(pid):
+        sys.exit(f"waitlib set: --producer-pid {pid} is a process of this session (its environment carries this lane's HARNESS_SESSION), and "
+                 f"this wait parks the lane (ends the session): the engine's end-of-session sweep kills every process of the session, and a "
+                 f"job a lane started with `setsid`/`nohup` is one of them — it would die the moment you park and nothing would finish the "
+                 f"wait (#1291). Start the job through the engine instead: `harness-wait spawn --log F --rc-file R --done F -- <command…>` "
+                 f"(it runs on the host, outside the session), then `harness-wait set --path F --producer-job <id> --deadline-s N`; or keep "
+                 f"your slot with --resume inject.")
 
 
 def do_park(path, spec):
@@ -372,7 +429,30 @@ def do_park(path, spec):
 
 def _pidns_kw():
     ns = own_pidns()
-    return {"pidns": ns} if ns else {}
+    if not ns:
+        return {}
+    st = pidns_init_start()
+    return {"pidns": ns, **({"pidns_init_start": st} if st is not None else {})}
+
+
+def spawn_dir():
+    """#1291: where a lane leaves its spawn requests for the engine: <run dir>/spawn, beside the wait spec. The run dir is the engine's
+    (outside the worktree, the scratchpad and the lane TMPDIR), so a request outlives nothing it should not and the host tick reads it."""
+    return os.path.join(os.path.dirname(os.path.abspath(spec_path())), "spawn")
+
+
+def producer_job_kw(job):
+    """The spec fields of a job `spawn` had the engine start: its HOST pid, the host's pid namespace and the job's start time — the pid
+    the lane itself sees means nothing on the host, and these are judged where the engine runs."""
+    ack = read_spec(os.path.join(spawn_dir(), f"{job}.ack"))
+    if not ack or not isinstance(ack.get("pid"), int):
+        sys.exit(f"waitlib set: no started job '{job}' — run `harness-wait spawn …` first and wait for it to print the job id")
+    kw = {"producer_pid": ack["pid"], "producer_job": job}
+    if ack.get("pidns"):
+        kw["pidns"] = ack["pidns"]
+    if ack.get("start") is not None:
+        kw["producer_start"] = ack["start"]
+    return kw
 
 
 def cmd_set(a):
@@ -383,8 +463,10 @@ def cmd_set(a):
     if a.pid is not None:
         spec = new_spec(a, "pid", pid=a.pid, **_pidns_kw())
     elif a.path is not None:
-        spec = new_spec(a, "file", path=os.path.abspath(a.path),
-                        **({"producer_pid": a.producer_pid, **_pidns_kw()} if a.producer_pid else {}))
+        if a.producer_job and a.producer_pid:
+            sys.exit("waitlib set: give --producer-job or --producer-pid, not both")
+        kw = producer_job_kw(a.producer_job) if a.producer_job else ({"producer_pid": a.producer_pid, **_pidns_kw()} if a.producer_pid else {})
+        spec = new_spec(a, "file", path=os.path.abspath(a.path), **kw)
     elif a.regex is not None:
         if not a.log:
             sys.exit("waitlib set: --regex needs --log")
@@ -409,6 +491,8 @@ def cmd_set(a):
     if should_park(spec, a):
         if spec.get("cond") == "file":
             refuse_reaped(spec, a)
+            if not a.producer_job:
+                refuse_session_producer(spec)
         return do_park(path, spec)
     write_spec(path, spec)
     print(f"wait set: {spec['what']}; deadline {time.strftime('%H:%M:%S', time.localtime(spec['deadline'])) if spec['deadline'] else 'none'}. "
@@ -456,7 +540,128 @@ def cmd_exec(a):
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"{rc}\n")
     os.replace(tmp, a.rc_file)
+    if a.done:   # #1291: the file a parked wait watches appears AFTER the rc file, so a woken lane finds both
+        with open(a.done, "a", encoding="utf-8"):
+            pass
     sys.exit(rc if 0 <= rc < 256 else 1)
+
+
+SPAWN_STALE_S = 24 * 3600     # an answered request, its ack and pid file are dropped after a day
+SPAWN_UNSERVED_S = 600        # a request nobody served in this long was abandoned by its lane (spawn gives up after --timeout-s)
+
+
+def cmd_spawn(a):
+    """#1291: write a spawn request for the engine and wait for its ack. The engine (spawn_tick, scripts/lib.sh) starts the command on the
+    host with `detach_launch`, without this session's HARNESS_SESSION, outside the lane's pid namespace and pane tree — so it survives
+    the park's end-of-session sweep — and answers with the job's host pid."""
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    if not cmd:
+        sys.exit("waitlib spawn: no command (waitlib.py spawn --log F --rc-file R --done F -- <command…>)")
+    wait_file = os.path.abspath(spec_path(a.file))
+    log = os.path.abspath(a.log or (os.path.splitext(wait_file)[0] + ".job.log"))
+    rc_file = os.path.abspath(a.rc_file or log + ".rc")
+    env_kv = {}
+    for kv in a.env or []:
+        k, sep, v = kv.partition("=")
+        if not sep or not k:
+            sys.exit(f"waitlib spawn: --env wants NAME=VALUE, got '{kv}'")
+        env_kv[k] = v
+    d = spawn_dir()
+    os.makedirs(d, exist_ok=True)
+    session = os.path.basename(wait_file)
+    session = session[:-5] if session.endswith(".wait") else session
+    job = f"{session}.{int(now())}.{os.getpid()}"
+    req = os.path.join(d, f"{job}.req")
+    for stale in (rc_file, os.path.abspath(a.done) if a.done else None):
+        if stale:
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
+    write_spec(req, {"v": 1, "job": job, "session": session, "argv": cmd, "cwd": os.getcwd(), "log": log, "rc_file": rc_file,
+                     "done": os.path.abspath(a.done) if a.done else "", "env": env_kv, "created": now()})
+    ack_path = os.path.join(d, f"{job}.ack")
+    end = now() + (a.timeout_s if a.timeout_s else 180)
+    while now() < end:
+        ack = read_spec(ack_path)
+        if ack:
+            if ack.get("error"):
+                sys.exit(f"waitlib spawn: the engine could not start the job: {ack['error']}")
+            print(f"spawned job {job}: host pid {ack.get('pid')}, log {log}, rc file {rc_file}. Now: harness-wait set --path "
+                  f"{os.path.abspath(a.done) if a.done else rc_file} --producer-job {job} --deadline-s <s>  (a wait of hours parks you; do "
+                  f"nothing more after it prints PARKED)")
+            return 0
+        time.sleep(0.2)
+    try:
+        os.unlink(req)
+    except OSError:
+        pass
+    sys.exit(f"waitlib spawn: the engine did not start the job within {int(a.timeout_s or 180)} s (no worker tick served {req}); the lane keeps its "
+             f"session: run the job with `harness-wait run`, or retry")
+
+
+def cmd_spawn_ack(a):
+    """The engine's half of spawn: record the host pid (and its start time and pid namespace) of the job it started, or why it could not."""
+    base = a.req[:-4] if a.req.endswith(".req") else a.req
+    ack = {"v": 1, "job": os.path.basename(base)}
+    if a.error:
+        ack["error"] = a.error
+    else:
+        ack.update({"pid": a.pid, "start": proc_start(a.pid), "pidns": own_pidns() or "", "t": now()})
+    write_spec(base + ".ack", ack)
+    try:
+        os.unlink(a.req)
+    except OSError:
+        pass
+    return 0
+
+
+def cmd_spawn_list(a):
+    """The unserved requests under --dir, one path per line; drops answered ones (an ack, its pid file) after a day and abandoned ones."""
+    try:
+        names = sorted(os.listdir(a.dir))
+    except OSError:
+        return 0
+    t = now()
+    for n in names:
+        p = os.path.join(a.dir, n)
+        try:
+            age = t - os.path.getmtime(p)
+        except OSError:
+            continue
+        if n.endswith(".req"):
+            if age > SPAWN_UNSERVED_S:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            else:
+                print(p)
+        elif age > SPAWN_STALE_S and n.rsplit(".", 1)[-1] in ("ack", "pid", "launch", "env", "sh"):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    return 0
+
+
+def cmd_spawn_req(a):
+    """One field of a request, for the engine's bash: `argv` is NUL-separated (a command with a newline in it survives)."""
+    rq = read_spec(a.req)
+    if rq is None:
+        return 1
+    if a.field == "argv":
+        # what the engine runs: this wrapper (rc file, done file), then the lane's command
+        argv = [sys.executable if not WINDOWS else "python3", os.path.abspath(__file__), "_exec", "--rc-file", rq["rc_file"]]
+        if rq.get("done"):
+            argv += ["--done", rq["done"]]
+        sys.stdout.write("\0".join(argv + ["--"] + [str(x) for x in rq["argv"]]) + "\0")
+    elif a.field == "env":
+        sys.stdout.write("".join(f"{k}={v}\0" for k, v in (rq.get("env") or {}).items()))
+    else:
+        v = rq.get(a.field, "")
+        print("" if v is None else v)
+    return 0
 
 
 def cmd_check(a):
@@ -580,13 +785,20 @@ def build():
         p.add_argument("--rc-file")
         p.add_argument("--resume", choices=("inject", "redispatch"))
     s = sub.add_parser("set"); common(s)
-    s.add_argument("--pid", type=int); s.add_argument("--path"); s.add_argument("--producer-pid", type=int); s.add_argument("--regex")
+    s.add_argument("--pid", type=int); s.add_argument("--path"); s.add_argument("--producer-pid", type=int); s.add_argument("--producer-job"); s.add_argument("--regex")
     s.add_argument("--winsma", type=int); s.add_argument("--limit", action="store_true")
     s.add_argument("--until", type=float); s.add_argument("--account"); s.add_argument("--slug"); s.add_argument("--label")
     s.set_defaults(fn=cmd_set)
     r = sub.add_parser("run"); common(r); r.add_argument("cmd", nargs=argparse.REMAINDER); r.set_defaults(fn=cmd_run)
-    x = sub.add_parser("_exec"); x.add_argument("--rc-file", required=True); x.add_argument("cmd", nargs=argparse.REMAINDER)
+    x = sub.add_parser("_exec"); x.add_argument("--rc-file", required=True); x.add_argument("--done"); x.add_argument("cmd", nargs=argparse.REMAINDER)
     x.set_defaults(fn=cmd_exec)
+    sp = sub.add_parser("spawn"); sp.add_argument("--file"); sp.add_argument("--log"); sp.add_argument("--rc-file"); sp.add_argument("--done")
+    sp.add_argument("--timeout-s", type=float, default=None); sp.add_argument("--env", action="append"); sp.add_argument("cmd", nargs=argparse.REMAINDER)
+    sp.set_defaults(fn=cmd_spawn)
+    sk = sub.add_parser("spawn-ack"); sk.add_argument("--req", required=True); sk.add_argument("--pid", type=int); sk.add_argument("--error")
+    sk.set_defaults(fn=cmd_spawn_ack)
+    sl = sub.add_parser("spawn-list"); sl.add_argument("--dir", required=True); sl.set_defaults(fn=cmd_spawn_list)
+    sr = sub.add_parser("spawn-req"); sr.add_argument("--req", required=True); sr.add_argument("--field", required=True); sr.set_defaults(fn=cmd_spawn_req)
     c = sub.add_parser("check"); c.add_argument("--file"); c.set_defaults(fn=cmd_check)
     f = sub.add_parser("fire"); f.add_argument("--file"); f.add_argument("--satisfied"); f.set_defaults(fn=cmd_fire)
     sh = sub.add_parser("show"); sh.add_argument("--file"); sh.add_argument("--field"); sh.set_defaults(fn=cmd_show)

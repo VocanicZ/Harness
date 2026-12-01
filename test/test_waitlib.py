@@ -355,15 +355,39 @@ try:
 finally:
     live.kill(); live.wait()
 wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", "999999")
-s0 = spec(); s0["pidns"] = "pid:[4026539999]"
+s0 = spec(); s0["pidns"] = "pid:[4026539999]"; s0["pidns_init_start"] = 777
 with open(SPEC, "w") as f:
     json.dump(s0, f)
-rc, out, _ = wl("check")
-check(rc == 1 and json.loads(out)["done"] is False, "a producer pid from a foreign pid namespace is not judged dead: waits for its file or deadline")
+
+
+def fake_proc(root, members):
+    """A /proc of its own (HARNESS_PROC_ROOT): members = [(pid, pidns inode, the pid in that namespace, start time in ticks)]."""
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    for pid, ns, inner, start in members:
+        os.makedirs(os.path.join(root, str(pid), "ns"))
+        os.symlink(f"pid:[{ns}]", os.path.join(root, str(pid), "ns", "pid"))
+        with open(os.path.join(root, str(pid), "status"), "w") as f_:
+            f_.write(f"Name:\tinit\nNSpid:\t{pid}\t{inner}\n")
+        with open(os.path.join(root, str(pid), "stat"), "w") as f_:
+            f_.write(f"{pid} (bw rap) " + " ".join(["S", "1"] + ["0"] * 17 + [str(start)] + ["0"] * 30) + "\n")
+
+
+FP = os.path.join(tmp, "fakeproc")
+
+
+def wl_proc(*args):
+    p_ = subprocess.run([sys.executable, WAITLIB, *args], capture_output=True, text=True, env={**env, "HARNESS_PROC_ROOT": FP}, timeout=60)
+    return p_.returncode, p_.stdout.strip(), p_.stderr.strip()
+
+
+fake_proc(FP, [(4100, 4026539999, 1, 777), (4101, 4026539999, 5, 800)])
+rc, out, _ = wl_proc("check")
+check(rc == 1 and json.loads(out)["done"] is False, "a producer pid from a foreign pid namespace whose init is still up is not judged dead: waits for its file or deadline")
 s0["deadline"] = time.time() - 5
 with open(SPEC, "w") as f:
     json.dump(s0, f)
-rc, out, _ = wl("check")
+rc, out, _ = wl_proc("check")
 check(rc == 0 and "deadline" in json.loads(out)["reason"], "…and its deadline still ends it")
 shutil.rmtree(job); os.makedirs(job)
 wl("clear")
@@ -434,6 +458,129 @@ if own_ns:
     check(wait_until(lambda: wl("check")[0] == 0), "…and fires when the job exits")
 else:
     check(waitlib.foreign_pidns({"cond": "pid", "pid": 1}) is False, "no /proc/self/ns/pid here: a spec without pidns is judged as before")
+
+
+print("== #1291: a producer in a pid namespace that is gone is gone, whatever the inode says now ==")
+wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", "999999")
+s1 = spec(); s1["pidns"] = "pid:[4026539999]"; s1["pidns_init_start"] = 777
+with open(SPEC, "w") as f:
+    json.dump(s1, f)
+rc, out, _ = wl("check")   # judged on this host's real /proc: no process is in pid:[4026539999]
+j = json.loads(out)
+check(rc == 0 and j["done"] is True and j.get("gone") is True and "producer gone" in j["reason"],
+      "a spec written in another pid namespace, with no process left in it and no file: gone at once (not skipped as foreign_pidns)")
+fake_proc(FP, [(4100, 4026539999, 1, 999), (4101, 4026539999, 5, 800)])
+rc, out, _ = wl_proc("check")
+check(rc == 0 and json.loads(out).get("gone") is True,
+      "the inode now belongs to a LATER lane (its init started at another time): the producer's namespace is gone, not alive")
+fake_proc(FP, [(4101, 4026539999, 5, 800)])
+rc, out, _ = wl_proc("check")
+check(rc == 1 and json.loads(out)["done"] is False, "members of the namespace but its init not readable: unknown, so not gone")
+s1.pop("pidns_init_start", None)
+with open(SPEC, "w") as f:
+    json.dump(s1, f)
+fake_proc(FP, [(4100, 4026539999, 1, 999)])
+rc, out, _ = wl_proc("check")
+check(rc == 1 and json.loads(out)["done"] is False, "a spec that recorded no init start cannot tell a reused inode from its own: a live-looking namespace is never gone")
+fake_proc(FP, [(4100, 4026530001, 1, 777)])
+rc, out, _ = wl_proc("check")
+check(rc == 0 and json.loads(out).get("gone") is True, "…but a namespace with no member at all is gone whatever was recorded")
+s1["deadline"] = time.time() + 600
+check(waitlib.pidns_state("pid:[4026539999]", None, os.path.join(tmp, "no-such-proc")) == "unknown", "no /proc to read: unknown, never gone")
+if own_ns:
+    wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", "999999")
+    st = spec()
+    check(st.get("pidns") == own_ns, "set --producer-pid records the pid namespace")
+    init_ns = ""
+    try:
+        init_ns = os.readlink("/proc/1/ns/pid")
+    except OSError:
+        pass
+    if init_ns == own_ns:
+        check(st.get("pidns_init_start") == waitlib.proc_start(1) and isinstance(st.get("pidns_init_start"), int),
+              "…and the start time of that namespace's init (pid 1 as this process sees it): what tells a reused inode from the producer's namespace")
+    else:
+        check("pidns_init_start" not in st, "…and no init start when /proc is not this namespace's (it would be the host init's)")
+wl("clear")
+
+print("== #1291: a parking --producer-pid that is a process of the lane's own session is refused ==")
+lane_u = "11111111-2222-3333-4444-555555555555"
+mine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env={**env, "HARNESS_SESSION": lane_u})
+other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env={**env, "HARNESS_SESSION": "someone-else"})
+started += [type("K", (), {"kill": lambda self, p=mine: p.kill()})(), type("K", (), {"kill": lambda self, p=other: p.kill()})()]
+time.sleep(0.3)
+ldur = os.path.join(tmp, "ldur"); os.makedirs(ldur)
+open(GHLOG, "w").close()
+if os.path.isdir("/proc/self"):
+    rc, out, err = wl_lane("set", "--path", os.path.join(ldur, "x.rc"), "--deadline-s", "64800", "--producer-pid", str(mine.pid), extra={"HARNESS_SESSION": lane_u})
+    check(rc != 0 and not os.path.exists(SPEC) and gh_calls() == [], "a parking file wait whose producer carries the lane's HARNESS_SESSION is refused: no spec, no gh call")
+    check("spawn" in err and "--resume inject" in err and "HARNESS_SESSION" in err and "setsid" in err,
+          "…the message names the sanctioned spawn, --resume inject, and why setsid/nohup does not save it")
+    rc, out, err = wl_lane("set", "--path", os.path.join(ldur, "x.rc"), "--deadline-s", "64800", "--producer-pid", str(mine.pid), "--resume", "inject", extra={"HARNESS_SESSION": lane_u})
+    check(rc == 0 and "PARKED" not in out and spec()["producer_pid"] == mine.pid, "the same call with --resume inject still works (the session is kept)")
+    wl("clear")
+    rc, out, err = wl_lane("set", "--path", os.path.join(ldur, "x.rc"), "--deadline-s", "64800", "--producer-pid", str(other.pid), extra={"HARNESS_SESSION": lane_u})
+    check("HARNESS_SESSION" not in err, "a producer of another session is not what the refusal is about")
+    wl("forget", "--dir", tmp, "--issue", "33"); open(GHLOG, "w").close(); wl("clear")
+
+print("== #1291: harness-wait spawn — a job the ENGINE starts on the host, outside the lane's session ==")
+runs = os.path.join(tmp, "runs"); os.makedirs(runs)
+LSPEC = os.path.join(runs, "sess-x.wait")
+lenv = {**env, "HARNESS_WAIT_FILE": LSPEC, "HARNESS_SESSION": lane_u}
+jd = os.path.join(tmp, "jobs"); os.makedirs(jd)
+jlog, jrc, jdone = (os.path.join(jd, n) for n in ("job.log", "job.rc", "job.done"))
+
+
+def reqs():
+    d = os.path.join(runs, "spawn")
+    return sorted(os.path.join(d, n) for n in os.listdir(d) if n.endswith(".req")) if os.path.isdir(d) else []
+
+
+pr = subprocess.Popen([sys.executable, WAITLIB, "spawn", "--log", jlog, "--rc-file", jrc, "--done", jdone, "--timeout-s", "30",
+                       "--env", "FOO=bar", "--", "echo", "hi"], env=lenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=wt)
+check(wait_until(lambda: len(reqs()) == 1), "spawn writes ONE request under <run dir>/spawn/ and waits for the engine")
+req = reqs()[0]
+rq = json.load(open(req))
+check(rq["argv"] == ["echo", "hi"] and rq["log"] == jlog and rq["rc_file"] == jrc and rq["done"] == jdone and rq["session"] == "sess-x"
+      and rq["env"] == {"FOO": "bar"} and os.path.realpath(rq["cwd"]) == os.path.realpath(wt), "…it names the command, log, rc file, done file, session, cwd and only the --env it was given")
+check("HARNESS_SESSION" not in json.dumps(rq), "…and carries nothing of the lane's HARNESS_SESSION")
+check(pr.poll() is None, "…the lane's spawn is still waiting: no ack yet")
+hostjob = Sleeper(); started.append(hostjob)
+rc, out, err = wl("spawn-ack", "--req", req, "--pid", str(hostjob.pid))
+check(rc == 0, "spawn-ack (the engine's half) records the host pid")
+so, se = pr.communicate(timeout=30)
+jid = os.path.basename(req)[:-4]
+check(pr.returncode == 0 and jid in so and str(hostjob.pid) in so, "…spawn returns once acked, naming the job id and the host pid")
+rc, out, err = wl_lane("set", "--path", jdone, "--producer-job", jid, "--deadline-s", "64800", "--resume", "inject", extra={"HARNESS_WAIT_FILE": LSPEC, "HARNESS_SESSION": lane_u})
+sp = json.load(open(LSPEC))
+check(rc == 0 and sp["producer_pid"] == hostjob.pid and sp.get("pidns") == own_ns and isinstance(sp.get("producer_start"), int) == (own_ns is not None),
+      "set --producer-job records the HOST pid, the host's pid namespace and the producer's start time")
+rc, out, _ = wl("check", "--file", LSPEC)
+check(rc == 1 and json.loads(out)["done"] is False, "…the live host job: pending")
+sp["producer_start"] = (sp.get("producer_start") or 0) + 1
+if own_ns:
+    json.dump(sp, open(LSPEC, "w"))
+    rc, out, _ = wl("check", "--file", LSPEC)
+    check(rc == 0 and json.loads(out).get("gone") is True, "…a pid whose start time changed (the number was reused by a later process) is gone")
+hostjob.kill(); hostjob.wait()
+wl_lane("set", "--path", jdone, "--producer-job", jid, "--deadline-s", "64800", "--resume", "inject", extra={"HARNESS_WAIT_FILE": LSPEC})
+rc, out, _ = wl("check", "--file", LSPEC)
+check(rc == 0 and json.loads(out).get("gone") is True, "…and gone once the host job died with no done file")
+rc, out, err = wl_lane("set", "--path", jdone, "--producer-job", "no-such-job", "--deadline-s", "600", extra={"HARNESS_WAIT_FILE": LSPEC})
+check(rc != 0 and "spawn" in err, "set --producer-job for a job that was never acked is refused")
+t0 = time.time()
+p2 = subprocess.run([sys.executable, WAITLIB, "spawn", "--log", jlog, "--timeout-s", "1", "--", "true"], env=lenv, capture_output=True, text=True, cwd=wt, timeout=30)
+check(p2.returncode != 0 and "engine" in p2.stderr and time.time() - t0 < 20 and reqs() == [], "no ack in time: spawn fails (the lane keeps its session) and withdraws its request")
+pr = subprocess.Popen([sys.executable, WAITLIB, "spawn", "--log", jlog, "--timeout-s", "30", "--", "true"], env=lenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=wt)
+wait_until(lambda: len(reqs()) == 1)
+wl("spawn-ack", "--req", reqs()[0], "--error", "cannot start: nope")
+so, se = pr.communicate(timeout=30)
+check(pr.returncode != 0 and "cannot start: nope" in se, "an engine that could not start the job says so: spawn fails with its reason")
+check(wl("spawn-list", "--dir", os.path.join(runs, "spawn"))[1] == "", "spawn-list shows no served request")
+xlog = os.path.join(jd, "x.out"); xrc = os.path.join(jd, "x.rc"); xdone = os.path.join(jd, "x.done")
+rc, _, _ = wl("_exec", "--rc-file", xrc, "--done", xdone, "--", sys.executable, "-c", "import sys; sys.exit(3)")
+check(rc == 3 and open(xrc).read().strip() == "3" and os.path.exists(xdone) and os.path.getmtime(xdone) >= os.path.getmtime(xrc),
+      "_exec --done writes the rc file, then the done file, whatever the exit code")
 
 for p in started:
     try:
