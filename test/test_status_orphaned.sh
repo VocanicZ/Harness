@@ -20,4 +20,17 @@ echo "$po" | grep '#52 ' | grep -q 'orphaned' && { echo "  FAIL: live lane on i1
 echo "$po" | grep '#53 ' | grep -q 'orphaned' && echo "  ok: closes only a closed issue, no lane -> orphaned" || { echo "  FAIL: #53 should be orphaned — got [$po]"; exit 1; }
 pu="$(pr_orphan_lines acme/widget "$PRS" "" "")"
 echo "$pu" | grep -q 'orphaned' && { echo "  FAIL: unknown issue list must mark nothing — got [$pu]"; exit 1; } || echo "  ok: gh could not list issues -> nothing marked orphaned"
+# --- #1280: on Windows `python3 -I` drops PYTHONUTF8 (the shim's UTF-8 mode, #406), so printing the warning sign raised UnicodeEncodeError
+# and `harness status` silently showed no PR rows. Model it: a python3 that starts with UTF-8 mode OFF in the C locale (ascii stdout).
+REALPY="$(command -v python3)"; SHIM="$(mktemp -d)"
+printf '#!/bin/sh\nLC_ALL=C PYTHONCOERCECLOCALE=0 exec "%s" -X utf8=0 "$@"\n' "$REALPY" >"$SHIM/python3"; chmod +x "$SHIM/python3"
+chk="$("$SHIM/python3" -c 'print("\u26a0")' 2>&1 || true)"
+if [[ "$chk" == *UnicodeEncodeError* ]]; then
+  pw="$(PATH="$SHIM:$PATH" pr_orphan_lines acme/widget "$PRS" "$OPEN" "hz-acme_widget-i10" 2>&1)"
+  echo "$pw" | grep '#1103' | grep -q $'\u26a0 orphaned' && echo "  ok: ⚠ orphaned prints as UTF-8 under python3 -I with UTF-8 mode off (#1280)" || { echo "  FAIL: #1280 no UTF-8 under -I — got [$pw]"; exit 1; }
+  [[ "$pw" != *$'\r'* ]] && echo "  ok: …with LF line endings" || { echo "  FAIL: CR in the rows"; exit 1; }
+else
+  echo "  ok: (this python cannot model a UTF-8-off start; skipped)"
+fi
+rm -rf "$SHIM"
 echo "── status orphaned PRs ok"

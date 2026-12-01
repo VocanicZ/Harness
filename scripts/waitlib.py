@@ -354,7 +354,8 @@ def do_park(path, spec):
     write_spec(path, spec)
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota-park.sh")
     try:
-        r = subprocess.run(["bash", script, str(issue), slug, str(int(wake_at(spec))), spec.get("what", "")],
+        r = subprocess.run(portable.resolve_argv(["bash", script, str(issue), slug, str(int(wake_at(spec))), spec.get("what", "")]),
+                           # never the bare `bash`: System32's WSL launcher on Windows (#1109, #1280)
                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
     except OSError as e:
         r = subprocess.CompletedProcess([], 1, "", f"cannot run {script}: {e}")

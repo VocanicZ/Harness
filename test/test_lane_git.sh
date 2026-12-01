@@ -76,6 +76,9 @@ echo "== two lane-bin copies on PATH do not loop (#1179) =="
 CP="$T/copies"; mkdir -p "$CP/a/scripts" "$CP/b/scripts"; cp -r "$LB" "$CP/a/scripts/"; cp -r "$LB" "$CP/b/scripts/"
 ln -s "$CP/a/scripts/lane-bin" "$CP/alias"
 RGD="$(dirname "$(PATH="$LB:$PATH" real_git)")"
+# (#1280: on Git for Windows the real git's directory (/ucrt64/bin) holds no `timeout`, `bash` or `env`, which the calls below and the wrapper's
+# `#!/usr/bin/env bash` need; /usr/bin has no git there, so the real git is still the first non-wrapper git found)
+RGD="$RGD:$(dirname "$(command -v timeout)"):$(dirname "$(command -v bash)"):$(dirname "$(command -v env)")"
 TWO="$CP/a/scripts/lane-bin:$CP/b/scripts/lane-bin:$RGD"
 out="$(PATH="$TWO" timeout 10 git --version 2>&1)"; assert_eq "$?" 0 "two copies: git --version finishes"
 assert_ok "…and prints the version" grep -q '^git version' <<<"$out"

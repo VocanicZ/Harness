@@ -39,6 +39,36 @@ def spec():
         return json.load(f)
 
 
+class Sleeper:
+    """A 60 s process whose .pid is the kind waitlib's --pid takes. On Windows that is an MSYS pid (portable.pid_alive reads it through
+    /proc/<pid>/winpid, #1280), not the native pid Popen reports, so the sleeper is started by Git's bash: `sleep 60 & echo $!`."""
+    def __init__(self):
+        if sys.platform == "win32":
+            self.p = subprocess.Popen([shutil.which("bash") or "bash", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+            self.pid = int(self.p.stdout.readline())
+        else:
+            self.p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            self.pid = self.p.pid
+
+    def kill(self):
+        if sys.platform == "win32":
+            subprocess.run([shutil.which("bash") or "bash", "-c", 'kill "$1" 2>/dev/null; true', "_", str(self.pid)])
+        self.p.kill()
+
+    def wait(self):
+        self.p.wait()
+        if sys.platform == "win32":   # the MSYS process can outlive its parent's death by a moment
+            end = time.time() + 10
+            while time.time() < end and portable_alive(self.pid):
+                time.sleep(0.1)
+
+
+def portable_alive(pid):
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import portable
+    return portable.pid_alive(pid)
+
+
 def wait_until(pred, secs=15):
     end = time.time() + secs
     while time.time() < end:
@@ -79,7 +109,7 @@ with ThreadPoolExecutor(8) as ex:
 check(sum(1 for r in res if r[0] == 0) == 1 and sum(1 for r in res if r[0] == 2) == 7, "one of eight concurrent fires wins, the others find no spec")
 
 print("== set: pid, path, regex ==")
-sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+sleeper = Sleeper()
 started.append(sleeper)
 rc, out, _ = wl("set", "--deadline-s", "600", "--pid", str(sleeper.pid))
 check(rc == 0 and wl("check")[0] == 1, "--pid: pending while the process lives")
@@ -112,7 +142,7 @@ check(rc != 0 and "exactly one of" in err, "a spec without a condition is refuse
 
 print("== the deadline ==")
 wl("clear")
-sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+sleeper = Sleeper()
 started.append(sleeper)
 wl("set", "--deadline-s", "1", "--pid", str(sleeper.pid))
 check(wl("check")[0] == 1, "before the deadline the job is pending")
@@ -237,6 +267,29 @@ rc, out, _ = wl_lane("set", "--path", os.path.join(tmp, "never"), "--deadline-s"
 check(rc == 0 and "PARKED" in out and spec()["cond"] == "file" and spec()["resume"] == "redispatch", "a file wait with a 20h --deadline-s parks")
 check(wl("parked", "--dir", tmp)[1].split("\t")[4] == "file", "…and parked reports its cond as file")
 wl("forget", "--dir", tmp, "--issue", "33"); open(GHLOG, "w").close()
+
+print("== the park never runs a bare `bash` (#1280): on Windows that is System32's WSL launcher, and every park was refused ==")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import waitlib as _wl   # noqa: E402
+_seen, _real_resolve = [], _wl.portable.resolve_argv
+_wl.portable.resolve_argv = lambda argv: _seen.append(list(argv)) or [sys.executable, "-c", "import sys; sys.exit(0)"]
+_old_env = {k: os.environ.get(k) for k in ("HARNESS_KIND", "HARNESS_ISSUE", "HARNESS_REPO")}
+os.environ.update(HARNESS_KIND="impl", HARNESS_ISSUE="77", HARNESS_REPO="acme/widget")
+_pspec = os.path.join(tmp, "park1280.wait")
+try:
+    _wl.do_park(_pspec, {"v": 1, "cond": "limit", "resume": "inject", "deadline": 0, "not_before": time.time() + 72000, "what": "x"})
+except SystemExit as e:
+    print(f"  (do_park exited: {e})")
+finally:
+    _wl.portable.resolve_argv = _real_resolve
+    for _k, _v in _old_env.items():
+        os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)
+check(len(_seen) == 1 and _seen[0][0] == "bash" and _seen[0][1].endswith("quota-park.sh") and _seen[0][2:4] == ["77", "acme/widget"],
+      "do_park hands its quota-park.sh command to portable.resolve_argv (the program that really runs is the resolver's, not a bare bash)")
+check(os.path.exists(_pspec), "…and a park whose command succeeds keeps its spec")
+_src = open(WAITLIB, encoding="utf-8").read()
+check('subprocess.run(["bash"' not in _src and "subprocess.call([\"bash\"" not in _src and 'Popen(["bash"' not in _src, "waitlib.py runs no subprocess through a bare [\"bash\", …] argv")
+os.unlink(_pspec)
 
 print("== a parked file wait must not point where the session reap deletes (#1275) ==")
 troot = os.path.join(tmp, "troot"); os.makedirs(troot)

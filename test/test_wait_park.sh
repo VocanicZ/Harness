@@ -119,7 +119,9 @@ rm -f "$FAKE_DIR/hold"
 assert_ok "the turn ends" wait_until 15 turn_is "$S" 1
 tick "$S"
 assert_ok "now it is idle: resumed once" wait_until 15 turn_is "$S" 2
-assert_ok "…naming the file" grep -qF "wait done: file $WD/.harness-task.md appeared" <<<"$(prompt_n 2)"
+# (#1280: waitlib stores os.path.abspath(path): on Windows C:\…\.harness-task.md, so compare the file on one spelling, not the raw text)
+wfile="$(grep -o 'wait done: file .* appeared' <<<"$(prompt_n 2)" | head -n1)"; wfile="${wfile#wait done: file }"; wfile="${wfile% appeared}"
+assert_eq "$(posix_path "$wfile")" "$(posix_path "$WD/.harness-task.md")" "…naming the file"
 
 echo "== 2c. a spec whose lane is gone is void; a new launch starts with none =="
 python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 600 --path "$RUN_DIR/never" >/dev/null
