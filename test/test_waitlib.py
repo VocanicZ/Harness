@@ -347,7 +347,7 @@ with open(target, "w") as f:
 rc, out, _ = wl("check")
 check(rc == 0 and "appeared" in json.loads(out)["reason"] and not json.loads(out).get("gone"), "…but once the file is there the old reason holds (file appeared)")
 os.unlink(target)
-live = subprocess.Popen(["sleep", "30"])
+live = Sleeper()   # #1280: on Windows a producer pid is an MSYS pid, not the native one Popen reports
 try:
     wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--producer-pid", str(live.pid))
     rc, out, _ = wl("check")
@@ -423,7 +423,7 @@ check(rc == 0 and out.startswith("wait done: pid 999999 exited, rc=7, log tail:"
 if own_ns:
     check(waitlib.evaluate({"cond": "pid", "pid": 999999, "pidns": own_ns, "deadline": time.time() + 600})["done"] is True,
           "a pid recorded in this very namespace is still judged by its liveness")
-    slp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); started.append(slp)
+    slp = Sleeper(); started.append(slp)
     wl("set", "--deadline-s", "600", "--pid", str(slp.pid))
     check(spec().get("pidns") == own_ns, "set --pid records the pid namespace it ran in")
     check(wl("check")[0] == 1, "…pending while the process lives")

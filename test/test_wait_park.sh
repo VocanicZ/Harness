@@ -95,9 +95,10 @@ lane i22 claude normal normal
 GOAL=ISSUE:22 launch_agent "$S" "$WD" >/dev/null 2>&1 && rm -f "$WD/.claude/ralph-loop.local.md"
 assert_ok "the lane's first turn ends" wait_until 15 turn_is "$S" 1
 sleep 300 & SLEEPER=$!; echo "$SLEEPER" > "$FAKE_DIR/job.pid"
-python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 6 --pid "$SLEEPER" --log "$FAKE_DIR/none.log" >/dev/null
+python3 "$WAITLIB" set --file "$RUN_DIR/$S.wait" --deadline-s 600 --pid "$SLEEPER" --log "$FAKE_DIR/none.log" >/dev/null
 tick "$S"; assert_eq "$(nturns)" "1" "before the deadline: not resumed"
-sleep 6.3; tick "$S"
+# #1280: the deadline is moved into the past, not waited for: a 6 s one had passed before a slow Windows tick even began
+spec_set "$RUN_DIR/$S.wait" deadline "$(( $(date +%s) - 1 ))"; tick "$S"
 assert_ok "past the deadline: resumed" wait_until 15 turn_is "$S" 2
 assert_ok "…naming the deadline" grep -qF "wait done: deadline passed (pid $SLEEPER" <<<"$(prompt_n 2)"
 kill "$SLEEPER" 2>/dev/null; wait "$SLEEPER" 2>/dev/null
