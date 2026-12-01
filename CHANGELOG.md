@@ -4,6 +4,13 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### A headless runner no longer dies when a reader holds `state.json` open, and two files stop running past the Windows cap (#1283)
+
+- On Windows the rename over `state.json` is refused while a reader (status, fleetview, web) has the file open. `write_json_atomic` retried for about a second and then raised, `Runner.save()` caught only `FileNotFoundError`, and the error ended the runner or its turn thread, leaving the lane `busy` for ever. `save()` now keeps the state in memory when the rename is refused and the runner rewrites it at its next poll, and the leftover temp file is removed.
+- `test/test_headless_usage_stats.sh` bounds every wait by wall-clock time (a count of tries never ended when each try started Python on a slow host), bounds the wait for the lane runner after `stop`, and keeps the runner's output so a red assertion prints it with `state.json`.
+- `test/test_lane_tend_tick.sh` is split in two (sections 9-12 are in `test/test_lane_tend_tick_2.sh`) so each half finishes under the per-test cap on Windows, where it is slower, not hung.
+- Tests: `test/test_headless_core.py` (`test_save_survives_a_reader_that_holds_state_json_open_and_writes_it_on_the_next_chance`).
+
 ### A parked file wait can no longer destroy the job it waits for, and a dead job wakes the issue (#1275)
 
 - A lane that parked on `waitlib set --path` with the job's output under the lane `TMPDIR`, the Claude scratchpad or its worktree lost the job when the session ended: the session reap removes all three. Nothing noticed, and the issue sat under `waiting-quota` until the deadline (about 18h of an idle fleet on #1215). `waitlib set` now refuses a parking `--path` / `--log` / `--rc-file` under those directories (nothing written, no label change) and names the way out: a durable directory plus a detached job, or `--resume inject`.

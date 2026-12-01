@@ -73,7 +73,14 @@ alive(){ alive_any "$1"; }
 # A Windows host forks ~10x slower and runs the full suite's files under load, so a headless lane's turn can take far longer than the
 # Linux timings below (#1107; the matrix's hl_wait scales the same way, #969): every wait is scaled up. It returns as soon as its
 # condition holds, so a green wait pays nothing.
-wait_until(){ local t="$1" i; shift; host_is_windows && t=$(( t * 8 )); for (( i = 0; i < t * 10; i++ )); do "$@" && return 0; sleep 0.1; done; return 1; }
+# The bound is wall-clock (#1283): a count of tries never ends when each try forks Python on a slow host, so a failure hung until the
+# 600 s cap and left a TIMEOUT instead of a FAIL line.
+wait_until(){ local t="$1" end; shift; host_is_windows && t=$(( t * 8 )); end=$(( SECONDS + t )); while :; do "$@" && return 0; (( SECONDS >= end )) && return 1; sleep 0.1; done; }
+# wait_pid <pid> <secs> — a bounded `wait`: reaps <pid> if it ends in time, else kills that pid only (never by pattern) and fails.
+wait_pid(){ local p="$1" t="$2" end; [[ $p =~ ^[0-9]+$ ]] && (( p > 1 )) || return 1; host_is_windows && t=$(( t * 8 )); end=$(( SECONDS + t ))
+  while kill -0 "$p" 2>/dev/null; do
+    (( SECONDS >= end )) && { kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 1; }; sleep 0.1; done
+  wait "$p" 2>/dev/null; return 0; }
 lane_field(){ python3 "$ROOT/scripts/cli/claude_headless.py" state --lane "$(headless_lane_dir "$1")" --field "$2" 2>/dev/null; }
 lane_field_is(){ [[ "$(lane_field "$1" "$2")" == "$3" ]]; }   # polled: `wait_until … test "$(lane_field …)" = x` reads once, before it waits (#606)
 pane_has(){ sess_capture "$1" 2>/dev/null | grep -qF "$2"; }
@@ -234,13 +241,15 @@ echo "== the lane runner records the account and when its rate-limit reading cha
 L="$RUN_DIR/lane-acct"; export FAKE_CLAUDE_DIR="$RUN_DIR/fake-acct"; mkdir -p "$FAKE_CLAUDE_DIR"; echo tool-use > "$FAKE_CLAUDE_DIR/plan"
 CLAUDE_CONFIG_DIR=/x/accounts/team/ HARNESS_LANE_DIR="$L" python3 "$ROOT/scripts/cli/claude_headless.py" run \
   --cwd "$RUN_DIR" --bin "python3 $FIX/fake-claude" --session-id 11111111-2222-3333-4444-555555555555 --message hi \
-  >/dev/null 2>&1 & lpid=$!
+  >"$RUN_DIR/acct-runner.out" 2>&1 & lpid=$!   # kept, and printed when an assertion below fails (it was thrown away, #1283)
 # (polled: `wait_until … test "$(…)" = 1` would read the field once, before waiting — a slow Windows host read it too early, #606)
 lane_is(){ [[ "$(python3 "$ROOT/scripts/cli/claude_headless.py" state --lane "$L" --field "$1" 2>/dev/null)" == "$2" ]]; }
 assert_ok "the lane ran its turn" wait_until 15 lane_is turn 1
-assert_ok "…and sits idle" wait_until 15 lane_is state idle
+f0=$TESTS_FAIL; assert_ok "…and sits idle" wait_until 15 lane_is state idle
+(( TESTS_FAIL > f0 )) && { echo "--- runner output:"; cat "$RUN_DIR/acct-runner.out"; echo "--- state.json:"; cat "$L/state.json" 2>&1; }
 st="$(cat "$L/state.json")"
-python3 "$ROOT/scripts/cli/claude_headless.py" stop --lane "$L" >/dev/null 2>&1; wait "$lpid" 2>/dev/null
+python3 "$ROOT/scripts/cli/claude_headless.py" stop --lane "$L" >/dev/null 2>&1
+assert_ok "…and the runner ends on stop" wait_pid "$lpid" 30
 assert_eq "$(jq -r .account <<<"$st")" team "the account is the lane's config dir, as the status line names it"
 # (the redirections sit on jq itself: on assert_ok they swallowed its `ok:`/`FAIL:` line, so a red here left no trace in the log, #1107)
 jq -e '.rate_limit_at > 0 and .rate_limit.unifiedWindows.seven_day.utilization == 0.94' <<<"$st" >/dev/null 2>&1; rl=$?
