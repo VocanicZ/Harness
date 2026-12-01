@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 3600
 # test_wait_park.sh — #1066: engine-owned waits. A lane that starts a long job writes a wait spec and ends its turn; the worker tick
 # (here the same steps worker_tend runs: watchdog_session + wait_tend) resumes its session ONCE when the job exits or the deadline
 # passes. The usage limit takes the same path for every CLI. Real detached headless runners replaying fake CLIs (claude's
