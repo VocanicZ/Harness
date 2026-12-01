@@ -87,6 +87,8 @@ elif cmd == "_worker":
     os.makedirs(home, exist_ok=True)
     with open(os.path.join(home, "events.jsonl"), "a") as e:
         e.write(json.dumps({"ts": "2026-11-04T10:00:00Z", "event": "launch", "session": sid, "issue": 2}) + "\n")
+    if os.environ.get("FAKE_HANG_FIRST") and n == 1:   # #1290: the first fleet never finishes; the crash test kills it
+        time.sleep(300)
     if not os.environ.get("FAKE_NO_FINISH"):
         put("prds.json", [{"number": 1, "state": "CLOSED"}])
         put("closed.json", [{"number": 1, "labels": [{"name": "prd"}]}, {"number": 2, "labels": [{"name": "ready-for-agent"}]},
@@ -584,6 +586,18 @@ def test_a_fleet_that_died_is_restarted_with_recover(a):
     starts = calls_of(a, "start")
     assert [s["args"] for s in starts] == [["start"], ["start", "--recover"]], starts
     assert _n(starts[1]["state_dir"]).endswith("/clone/.harness")
+
+
+@with_arm(["start|ok"], extra_env=dict(HOST, FAKE_HANG_FIRST="1"))
+def test_the_crash_test_kills_the_fleet_once_and_start_recover_brings_it_back(a):   # #1290
+    p = a.run("harness", "--crash-at-secs", "1")
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
+    r = a.result()
+    assert r["status"] == "ok" and r["counts"]["crashes"] == 1 and r["counts"]["fleet_restarts"] == 1, r
+    starts = calls_of(a, "start")
+    assert [s["args"] for s in starts] == [["start"], ["start", "--recover"]], starts
+    assert a.decoy_alive(), "the crash killed the fleet's own pids, nobody else's"
+    assert "crash test: killed" in open(os.path.join(a.e.results, "t1", "harness.logs", "run.log")).read()
 
 
 @with_arm(["start-restart|ok"])

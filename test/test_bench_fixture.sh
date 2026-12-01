@@ -170,4 +170,39 @@ assert_ok "large broken rounding: some hidden test fails" test "$(fragf failed "
 assert_ok "large broken rounding: the rest pass" test "$(fragf passed "$W/lg-broken.json")" -gt 0
 assert_eq "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["fuzz"]; print(f["fuzz_divergences"] > 0)' "$W/lg-broken.json")" "True" "large broken rounding: the fuzz sees it too"
 
+echo "=== the upstream-replay fixture (#1290): one real project, its next upstream changes, hidden tests that were checked ==="
+RP="$ROOT/bench/fixture-replay"
+assert_ok "replay: the fixture ships its parts"  bash -c "test -s '$RP/fixture.json' && test -s '$RP/issues.json' && test -s '$RP/brief.md' && test -s '$RP/hidden/expected.json.gz' && test -s '$RP/hidden/run_hidden.py' && test -d '$RP/hidden/files'"
+assert_eq "$(python3 - "$RP" <<'PY'
+import gzip, json, os, re, sys
+rp = sys.argv[1]
+m = json.load(open(os.path.join(rp, "fixture.json")))
+iss = json.load(open(os.path.join(rp, "issues.json")))
+ex = json.load(gzip.open(os.path.join(rp, "hidden", "expected.json.gz"), "rt"))
+brief = open(os.path.join(rp, "brief.md"), encoding="utf-8").read()
+ok = []
+ok.append(("a real project of 50k+ lines", m["lines"] >= 50000))
+ok.append(("base and end pinned by sha", all(re.fullmatch(r"[0-9a-f]{40}", m[k]) for k in ("base", "end"))))
+ok.append(("30 to 40 upstream changes", 30 <= len(iss) <= 40))
+ok.append(("all merged after June 2026", all(i["merged"] >= "2026-07-01" for i in iss)))
+ok.append(("in the order they were merged", [i["merged"] for i in iss] == sorted(i["merged"] for i in iss)))
+ok.append(("every change is in the brief, in order", [brief.index("## Change %02d: " % n) for n in range(1, len(iss) + 1)] == sorted(brief.index("## Change %02d: " % n) for n in range(1, len(iss) + 1))))
+ok.append(("a module per change and one for the rest", sorted(m["modules"]) == ["%02d" % n for n in range(len(iss) + 1)]))
+added, reg, dropped = set(ex["added"]), set(ex["regression"]), ex["dropped"]
+plain = {a.split(":", 1)[1] for a in added}
+ok.append(("hidden tests: added and regression", len(added) >= 100 and len(reg) >= 1000))
+ok.append(("every added id is named for its change", all(re.match(r"^M\d\d:", a) and a[1:3] in m["modules"] for a in added)))
+ok.append(("a test is added, regression or dropped, never two", not (plain & reg) and not (plain & set(dropped)) and not (reg & set(dropped))))
+ok.append(("drops are reported with a reason", len(dropped) > 0 and all(isinstance(v, str) and v for v in dropped.values())))
+ok.append(("the brief names no hidden test", not any(t.rsplit(".", 1)[-1].split("[")[0] in brief for t in list(plain)[:200] if len(t.rsplit(".", 1)[-1]) > 24)))
+print(" ".join(n for n, good in ok if not good) or "all")
+PY
+)" "all" "replay: the committed fixture has the shape the issue states (real size, 30-40 pinned changes after June 2026, checked hidden tests, drops reported)"
+assert_ok "replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported)" \
+  python3 "$ROOT/test/test_bench_replay.py"
+# the real one (about 20 minutes, needs the network): BENCH_REPLAY_SELFTEST=1
+if [[ "${BENCH_REPLAY_SELFTEST:-}" == 1 ]]; then
+  assert_ok "replay: the real reference passes every hidden test and the base fails every added one" python3 "$ROOT/bench/replay.py" selftest
+fi
+
 finish

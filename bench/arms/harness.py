@@ -50,6 +50,10 @@ for a fleet that was done after 13: the loop's `until harness status | grep -qE 
 board has a PRD and none is open it ends that turn (`terminate`, its own handle) and counts it in
 `counts.front_door_ended`. `end_front=0` turns that off: the arm then waits for the front door like before.
 
+THE CRASH TEST (#1290). With `--crash-at-secs S` the fleet is killed once, S seconds in, while it has live pids: SIGKILL
+for each pid in its pidfiles and `tmux kill-session` for each session of its own prefix (counts.crashes). The restart
+logic below sees it down twice and runs `harness start --recover`, which counts in fleet_restarts like any restart.
+
 DONE = every PRD issue of the run repo is closed. Counts: issues_closed (closed issues that are not PRDs),
 prs_merged, workers, continue_replies, fleet_restarts.
 
@@ -58,7 +62,7 @@ CONFIG AND RESTARTS DISCLOSED (#584). The arm records what the front door's init
 made by hand: every `harness start` its Bash calls ran after the first (the engine logs no start/stop events,
 so the front door's own transcript in the stream is the record). `bench/figures.py` renders both under the table.
 """
-import glob, hashlib, importlib.util, json, os, re, shlex, shutil, subprocess, threading
+import glob, hashlib, importlib.util, json, os, re, shlex, shutil, signal, subprocess, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -167,6 +171,30 @@ class Fleet:
             if _pid_alive(pid):
                 out.append(pid)
         return out
+
+    def crash(self):
+        """The crash test (#1290): SIGKILL every pid in the fleet's own pidfiles and every tmux session of its prefix,
+        no clean stop, so what survives is what a power cut leaves. Only pids the fleet wrote, only its own prefix."""
+        killed = 0
+        for pid in self.live_pids():
+            if isinstance(pid, int) and pid > 1:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
+                except OSError:
+                    pass
+        try:
+            p = subprocess.run(armlib.resolve(["tmux", "list-sessions", "-F", "#{session_name}"]), env=self.env(),
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            for name in p.stdout.split() if p.returncode == 0 else []:
+                if name.startswith(self.prefix):
+                    subprocess.run(armlib.resolve(["tmux", "kill-session", "-t", name]), env=self.env(), capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=60)
+                    killed += 1
+        except (OSError, subprocess.SubprocessError) as e:   # no tmux on this host: the pids were the fleet
+            self.ctx.log(f"crash test: tmux not asked: {e!r}")
+        self.ctx.log(f"crash test: killed {killed} fleet processes and sessions")
+        return killed
 
     def stop(self):
         """Stop what the arm started: the engine's own stop for this state dir, nothing else."""
@@ -434,6 +462,8 @@ def run(ctx):
             if total and not open_prds:
                 ctx.log("every PRD is closed: done")
                 break
+            if fleet.live_pids() and ctx.crash_due():    # the crash test (#1290): kill it hard, the branch below recovers it
+                fleet.crash()
             down = 0 if fleet.live_pids() else down + 1
             if down >= 2:
                 if ctx.counts.get("fleet_restarts", 0) >= MAX_RESTARTS:

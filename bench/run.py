@@ -96,6 +96,11 @@ def progresslib():
     return _bylib("bench_progress", "progress.py")
 
 
+def replaylib():
+    """bench/replay.py: the upstream-replay fixture's builder and runner (#1290)."""
+    return _bylib("bench_replay", "replay.py")
+
+
 def agglib():
     """bench/aggregate.py: median and range over an arm's runs, loaded by path."""
     spec = importlib.util.spec_from_file_location("bench_aggregate", os.path.join(HERE, "aggregate.py"))
@@ -469,6 +474,8 @@ class Ctx:
         self.extra = {}   # more top-level fields for the results JSON (never one the runner owns)
         self.fixture = None   # bench/fixtures.py's Fixture of this run (#592)
         self.change = None    # bench/progress.py's Change: the mid-run requirement change, or None
+        self.crash_at = None  # epoch seconds at which the arm is killed once and resumed (#1290), or None
+        self._crashed = False
         self._procs, self._lock = [], threading.Lock()
 
     def add_transcripts(self, *paths):
@@ -490,6 +497,18 @@ class Ctx:
     def change_due(self):
         """True when the change has fired and the arm has not taken it (an arm may interrupt a long turn for it)."""
         return self.change is not None and self.change.due()
+
+    def crash_due(self):
+        """True once, when the run's crash time has passed (`--crash-at-secs`, #1290): the arm kills what it started the
+        hard way (SIGKILL, no clean stop) and carries on through its own resume path. Counted in counts.crashes. An arm
+        that cannot crash right now (no session yet) does not call this, so the crash waits for it."""
+        with self._lock:
+            if self.crash_at is None or self._crashed or time.time() < self.crash_at:
+                return False
+            self._crashed = True
+        self.count("crashes")
+        self.log("crash test: the arm is killed now and resumed")
+        return True
 
     def spawn(self, argv, **kw):
         """subprocess.Popen, tracked: the runner terminates it (by its own handle) at a cap."""
@@ -986,6 +1005,9 @@ def parse_args(argv):
                     help="a fixture with milestones: how often the repo is graded while the arm works (default 300)")
     ap.add_argument("--wall-cap-secs", type=_secs_arg, default=WALL_CAP_S)
     ap.add_argument("--cost-cap-usd", type=_cap_usd_arg, default=COST_CAP_USD)
+    ap.add_argument("--crash-at-secs", type=_secs_arg, default=None, metavar="S",
+                    help="kill the arm once, S seconds into the run (SIGKILL), and resume it (plain: claude --resume; "
+                         "harness: harness start --recover); counts.crashes says whether it fired (#1290)")
     ap.add_argument("--expected-usd", type=_usd_arg, default=None, help="expected spend for the guard (default: the cap)")
     ap.add_argument("--run-dir", type=_dir_arg, default=None, help="the fleet run dir holding usage-holds/ (default: $RUN_DIR)")
     ap.add_argument("--poll-secs", type=_secs_arg, default=5.0)
@@ -1191,10 +1213,13 @@ def execute_one(a, arm, opts, g, fc, st, slot):
             gh.no_actions(repo)
             clone = os.path.join(work, "clone")
             gh.clone(repo, clone)
+            if fx.replay:
+                replaylib().ensure(fx)   # the upstream tree the arm starts from is built, not committed (#1290)
             gh.seed(repo, clone, fx.brief, fx.seed)
             ctx = Ctx(a.arm, repo, clone, logs, threading.Event(), opts, caps, log)
             ctx.run, ctx.fixture = slot["index"], fx
             t0 = time.time()
+            ctx.crash_at = t0 + a.crash_at_secs if a.crash_at_secs else None
             if fx.milestones:   # graded while it works; the mid-run change fires on progress (bench/progress.py)
                 pl = progresslib()
                 ctx.change = pl.Change(fx.change, fx.change_at, t0) if fx.change else None
@@ -1237,9 +1262,12 @@ def execute_one(a, arm, opts, g, fc, st, slot):
             res["hidden_tests"] = {k: v for k, v in graded.items() if k != "fuzz"}
             res.update(fuzz_fields(graded.get("fuzz")))
             res.update(derived_fields(res, fx, watcher, ctx, st, logs, time.time() - t0))
-            res.update(quality(work, a.quality, log))
-            res.update(coverage(work, a.testcov, log))
-            if not str(res.get("quality")).startswith("ok"):
+            if fx.replay:   # a 195k-line upstream project: the hidden tests are its own, a scan of it says nothing about the arm
+                res.update(quality="skipped (replay fixture)", coverage="skipped (replay fixture)")
+            else:
+                res.update(quality(work, a.quality, log))
+                res.update(coverage(work, a.testcov, log))
+            if not fx.replay and not str(res.get("quality")).startswith("ok"):
                 print(f"bench: INVALID RUN: the {a.arm} arm's quality scan was skipped ({res['quality']}); a host "
                       "problem must not count against an arm: fix it and rerun the whole run", file=sys.stderr)
             res["weekly_window_pct"] = (round(m["cost_usd"] / g["usd_per_pct"], 2) if g["usd_per_pct"] else None)

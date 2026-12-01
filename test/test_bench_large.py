@@ -35,7 +35,7 @@ figures = load("t_figures", os.path.join(BENCH, "figures.py"))
 
 # --- the registry -----------------------------------------------------------------------------
 def test_the_registry_knows_both_fixtures_and_defaults_to_pennywise():
-    assert fixtures.names() == ["pennywise", "medium", "large", "long"] and fixtures.DEFAULT == "pennywise"
+    assert fixtures.names() == ["pennywise", "medium", "large", "long", "replay"] and fixtures.DEFAULT == "pennywise"
     p, lg = fixtures.load(), fixtures.load("large")
     assert (p.name, p.package, p.cmd_env, p.phases, p.milestones, p.change) == ("pennywise", "pennywise", "PENNYWISE_CMD", False, False, None)
     assert p.brief == os.path.join(BENCH, "fixture", "brief.md") and p.plain_max_replies == 20
@@ -50,6 +50,15 @@ def test_the_registry_knows_both_fixtures_and_defaults_to_pennywise():
         assert "nope" in str(e)
     else:
         raise AssertionError("an unknown fixture is refused")
+
+
+def test_the_replay_fixture_is_registered_and_is_the_only_one_that_skips_build_and_fuzz():   # #1290
+    rp = fixtures.load("replay")
+    assert (rp.name, rp.package, rp.replay, rp.phases, rp.milestones, rp.change) == ("replay", "networkx", True, False, False, None)
+    assert rp.seed == os.path.join(BENCH, "fixture-replay", "seed") and rp.runner == os.path.join(BENCH, "fixture-replay", "hidden", "run_hidden.py")
+    assert rp.plain_max_replies == 60 and rp.module_of("M07:networkx.x.test_y") == "07" and rp.module_of("networkx.x.test_y") is None
+    assert sorted(rp.modules)[0] == "00" and len(rp.modules) == 37, "one module per upstream change, and the unclaimed tests"
+    assert [n for n in fixtures.names() if fixtures.load(n).replay] == ["replay"]
 
 
 def test_the_change_request_is_one_text_with_the_three_changes():

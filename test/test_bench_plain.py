@@ -50,6 +50,11 @@ with open(os.path.join(cfg, "projects", "p", sid + ".jsonl"), "a") as t:
     t.write(json.dumps({"type": "assistant", "timestamp": "2026-11-04T10:00:0%dZ" % (n % 10),
                         "effort": "medium", "message": {"id": "m%d" % n, "model": "claude-opus-5-5",
                                     "usage": {"input_tokens": 100, "output_tokens": 1000}, "content": []}}) + "\n")
+if action == "hang":   # a turn that is still running when the crash test kills it (#1290)
+    import time
+    time.sleep(2)
+    print(json.dumps({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "working"}]}}), flush=True)
+    time.sleep(300)
 if action == "commit":
     g = ["git", "-c", "user.name=fake", "-c", "user.email=f@x"]
     open("pennywise.py", "a").write("# turn %d\n" % n)
@@ -106,6 +111,28 @@ def with_plain(plan, init=None):
         wrapped.__name__ = fn.__name__
         return wrapped
     return deco
+
+
+@with_plain(["hang|", "commit|All done, pushed to main."])
+def test_the_crash_test_kills_a_turn_once_and_resumes_the_same_session(p):   # #1290
+    r = p.run("--crash-at-secs", "1")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    res = p.result()
+    assert tb.bench_run.validate(res) == [] and (res["status"], res["error"]) == ("ok", None), res
+    assert res["counts"] == {"continue_replies": 0, "commits": 1, "crashes": 1}, res["counts"]
+    calls = p.calls()
+    assert len(calls) == 2, calls
+    sid = open(os.path.join(p.fd, "sid")).read().strip()
+    assert "--resume" not in calls[0]["argv"] and calls[1]["argv"][calls[1]["argv"].index("--resume") + 1] == sid
+    assert calls[1]["prompt"] == plain.CONTINUE_REPLY, "the resume carries the scripted line, and is not counted as a continue reply"
+    log = open(p.logs("run.log")).read()
+    assert log.count("crash test: the arm is killed now and resumed") == 1
+
+
+@with_plain(["commit|All done, pushed to main."])
+def test_no_crash_time_means_no_crash(p):   # #1290
+    assert p.run().returncode == 0
+    assert "crashes" not in p.result()["counts"]
 
 
 @with_plain(["none|I built the parser. Want me to carry on with the CLI?", "commit|All done, pushed to main."])
