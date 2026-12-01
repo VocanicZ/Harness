@@ -368,6 +368,31 @@ def test_windows_spawn_puts_the_turn_in_a_job_and_a_turn_that_ends_on_its_own_on
     assert p._hx_job is None and closed == []
 
 
+def test_save_survives_a_reader_that_holds_state_json_open_and_writes_it_on_the_next_chance():
+    """#1283: Windows refuses the rename over state.json while a reader has it open. write_json_atomic retries for
+    ~1 s and then raises PermissionError; that must not kill the runner or the turn thread, and the state it
+    could not write must land on the next flush, not be lost (the turn-end `idle` stayed `busy` for ever)."""
+    tmp = tempfile.mkdtemp()
+    lane = os.path.join(tmp, "lane"); os.makedirs(lane)
+    r = core.Runner(fh.ADAPTER, lane, tmp)
+    r.save(state="busy", turn=1)
+    real_replace, real_sleep, calls = os.replace, core.time.sleep, []
+
+    def refuse(src, dst):
+        calls.append(dst)
+        raise PermissionError(13, "Access is denied", dst)
+    os.replace, core.time.sleep = refuse, lambda s: None
+    try:
+        r.save(state="idle")   # raised PermissionError out of save() before the fix
+    finally:
+        os.replace, core.time.sleep = real_replace, real_sleep
+    assert calls, "the rename was never attempted"
+    assert core.read_state(lane).get("state") == "busy", "the refused write must not have landed"
+    r.poll_inbox()   # the idle loop's next chance: the reader is gone, the kept state is written
+    st = core.read_state(lane)
+    assert st.get("state") == "idle" and st.get("turn") == 1, f"the kept state was not written: {st}"
+
+
 if __name__ == "__main__":   # no pytest: the Windows suite host installs nothing beyond the standard library (#606)
     fails = 0
     for name, fn in sorted(globals().items()):

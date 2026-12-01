@@ -115,7 +115,12 @@ def write_json_atomic(path, data):
             os.replace(tmp, path); return
         except PermissionError:
             time.sleep(0.02)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
 
 
 def send(lane, text, kind="message"):
@@ -415,6 +420,7 @@ class Runner:
         self.model, self.effort, self.flags = model, effort, shlex.split(flags or "")
         self.stopping = False
         self.state_seen = False   # state.json written by this runner (lane_gone)
+        self.state_dirty = False  # a save the OS refused (a reader held state.json open, #1283): rewritten at the next chance
         self.queue = []      # read from the inbox, not yet delivered
         prev = read_state(lane)
         self.state = {
@@ -455,9 +461,15 @@ class Runner:
         try:
             write_json_atomic(self.p["state"], self.state)
             self.state_seen = True
+            self.state_dirty = False
         except FileNotFoundError:
             if not self.lane_gone():
                 raise
+        except PermissionError:
+            # Windows refuses the rename while a reader (status, fleetview, web) holds state.json open, past
+            # write_json_atomic's retries. self.state keeps the change; it must never kill the runner or the turn
+            # thread (the turn-end `idle` stayed `busy` for ever, #1283): poll_inbox rewrites it.
+            self.state_dirty = True
 
     def event(self, ev):
         if self.lane_gone():
@@ -483,6 +495,7 @@ class Runner:
         msgs, self.read_offset = read_inbox(self.lane, self.read_offset)
         if msgs:
             self.queue.extend(msgs)
+        if msgs or self.state_dirty:
             self.save()
 
     def stop_requested(self):
