@@ -1883,9 +1883,47 @@ quota_wake_tick(){ local f="$RUN_DIR/quota-wake.stamp" now t waiting n live sf c
       python3 "$WAITLIB_PY" forget --dir "$RUN_DIR" --issue "$n" 2>/dev/null
       parked_live_clear "$n"   # the park is over — the issue is claimable again at once
       harness_event wait_done cond="${cond:-none}" resume=redispatch repo="$SLUG" issue="$n" ${gone:+reason=producer_gone}
-      [[ -n "$gone" ]] && gh issue comment "$n" -R "$SLUG" --body "The job this issue was parked for died before it finished ($gone). The run is lost: restart it when this issue resumes, and keep its files and process outside \$TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), started detached from the session (#1275)." >/dev/null 2>&1
+      [[ -n "$gone" ]] && gh issue comment "$n" -R "$SLUG" --body "The job this issue was parked for died before it finished ($gone). The run is lost: restart it when this issue resumes, keep its files outside \$TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), and start it with \`harness-wait spawn\` so the engine runs it on the host: a job the lane starts itself, even with \`setsid\`/\`nohup\`, is killed when the session ends (#1275, #1291)." >/dev/null 2>&1
     fi
   done
+  return 0; }
+# spawn_tick — #1291: start the jobs lanes asked for with `harness-wait spawn` (scripts/waitlib.py). A job a lane starts itself, even `setsid nohup`,
+# dies when the lane parks: ending a session kills every process carrying its HARNESS_SESSION and the pane's whole process tree, and under the
+# lane's `bwrap --unshare-pid` an orphaned job hangs off the namespace's init, which is in that tree. So the lane leaves a request under
+# $RUN_DIR/spawn and waits; this tick, on the HOST (a worker, outside every lane's namespace and pane tree), starts the command with detach_launch
+# wrapped in `waitlib.py _exec` (rc file, then done file) WITHOUT the lane's per-session environment, and acks with the job's host pid, which the
+# lane's park then records (`set --path F --producer-job`). Only a request of a LIVE session is served. Runs every worker tick (cheap: one ls).
+SPAWN_STRIP_ENV=(HARNESS_SESSION HARNESS_WAIT_FILE HARNESS_ISSUE HARNESS_KIND HARNESS_REPO HARNESS_WORKTREE)
+spawn_tick(){ local d="$RUN_DIR/spawn" req job sess cwd log kv pidf pid
+  [[ -d "$d" ]] || return 0
+  while IFS= read -r req; do
+    [[ -f "$req" ]] || continue
+    job="$(basename "$req" .req)"
+    sess="$(python3 "$WAITLIB_PY" spawn-req --req "$req" --field session 2>/dev/null)"
+    if [[ -z "$sess" ]] || ! session_live "$sess"; then
+      python3 "$WAITLIB_PY" spawn-ack --req "$req" --error "session '$sess' is not a live lane of this fleet" 2>/dev/null; continue; fi
+    cwd="$(python3 "$WAITLIB_PY" spawn-req --req "$req" --field cwd 2>/dev/null)"
+    log="$(python3 "$WAITLIB_PY" spawn-req --req "$req" --field log 2>/dev/null)"
+    local -a argv=() envkv=()
+    mapfile -d '' -t argv < <(python3 "$WAITLIB_PY" spawn-req --req "$req" --field argv 2>/dev/null)
+    mapfile -d '' -t envkv < <(python3 "$WAITLIB_PY" spawn-req --req "$req" --field env 2>/dev/null)
+    if (( ${#argv[@]} < 6 )) || [[ -z "$log" ]]; then
+      python3 "$WAITLIB_PY" spawn-ack --req "$req" --error "malformed request" 2>/dev/null; continue; fi
+    pidf="$d/$job.pid"; rm -f "$pidf"; mkdir -p "$(dirname "$log")" 2>/dev/null
+    # a subshell: the strip and the lane's own --env touch only the child, never this worker
+    if ( for kv in "${SPAWN_STRIP_ENV[@]}"; do unset "$kv"; done
+         for kv in "${envkv[@]}"; do [[ "$kv" == HARNESS_SESSION=* ]] || export "$kv"; done
+         cd "${cwd:-$RUN_DIR}" 2>/dev/null || cd "$RUN_DIR"
+         detach_launch -a "$pidf" "$log" "${argv[@]}" ) 2>"$d/$job.err"; then
+      pid="$(cat "$pidf" 2>/dev/null)"
+      if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )); then
+        python3 "$WAITLIB_PY" spawn-ack --req "$req" --pid "$pid" 2>/dev/null
+        log "spawn: $sess — started job $job on the host (pid $pid; outside the session, #1291)"
+        continue
+      fi
+    fi
+    python3 "$WAITLIB_PY" spawn-ack --req "$req" --error "could not start the command: $(head -c 300 "$d/$job.err" 2>/dev/null | tr '\n' ' ')" 2>/dev/null
+  done < <(python3 "$WAITLIB_PY" spawn-list --dir "$d" 2>/dev/null)
   return 0; }
 # --- #1050: a lane whose branch predates the winsma protocol check ------------------------------------------------
 # Every lane streams the lock code from its own worktree. #1041 put a protocol check (ws_proto_check) in test/smoke/winsma/lock.sh, but a

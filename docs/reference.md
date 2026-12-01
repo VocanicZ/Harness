@@ -1627,6 +1627,21 @@ still went to wait/poll wake-ups. So the engine waits. A wait is one JSON **wait
   `quota_wake_tick` (pool chores, throttled by `HARNESS_QUOTA_WAKE_S`, default 60) removes the label when the spec's reset time has passed
   (a file park: its file appeared or its deadline passed; no spec on this host: at once) and no usage hold stands for the spec's account,
   one issue per `HARNESS_WAIT_STAGGER_S`, and forgets the spec: the issue is re-dispatched once, as a resume.
+- **A job a park waits on is started by the engine (#1291).** A job a lane starts itself dies when the lane parks, even with `setsid`/`nohup`: ending
+  a session (`proc_sweep_session`, #418: `tmux_sess_kill`, `stats_sweep_ended`, the headless sweep) kills every process whose environment carries the
+  lane's `HARNESS_SESSION` (a detached job inherits it) and every process in the pane's tree, and under the lane wrapper's `bwrap --unshare-pid` an
+  orphaned job hangs off the namespace's init, which is in that tree (a lane cannot reach `systemd-run --user` either). So the lane runs
+  `harness-wait spawn --log F --rc-file R [--done F] -- <command…>`: it leaves a request under `<run dir>/spawn/` and waits (`--timeout-s`, default
+  180) while `spawn_tick` (pool chores, every tick, on the host, outside every lane's namespace and pane tree) starts the command with
+  `detach_launch`, wrapped in `waitlib.py _exec` (the rc file, then the done file), without `HARNESS_SESSION` and the lane's other per-session
+  `HARNESS_*`, and acks with the job's HOST pid. Only a live session's request is served; the command runs as the fleet's user, unsandboxed. The lane
+  then parks with `harness-wait set --path <done file> --producer-job <id> --deadline-s S`, which records the host pid, its start time and the host's
+  pid namespace in the spec. `waitlib set` **refuses** to park a `--path` wait whose `--producer-pid` is a process of the lane's own session
+  (`--resume inject` still works). A parked file wait is judged **gone** at the next `quota_wake_tick`, not at the deadline, when: its directory was
+  removed; the host job's pid is dead or now another process (start time differs); or a `--producer-pid` recorded inside another pid namespace
+  (`pidns`, #1228) belongs to a namespace with no process left. A namespace inode is reused by later namespaces, so the spec also records the start
+  time of that namespace's init (`pidns_init_start`): an inode whose init started at another time is a later lane's, not the producer's. Where there is
+  no pid namespace (Windows, macOS) the `HARNESS_SESSION` sweep still applies, and `spawn_tick` strips it there too.
 
 Both wakes log `wait: <session> — wait done: …` / `winsma-wake: …` / `quota-wake: …` and write a `wait_done` event (`cond`). Acceptance on the claude host: `python3
 ~/ops/poll-burn.py 24` shows poll-wake at most 10% of spend over 24 h on a release carrying this.

@@ -174,6 +174,20 @@ assert_eq "$(edits)" "1" "the file appeared: woken as before"
 assert_eq "$(comments)" "0" "...with no 'job died' comment"
 assert_ok "...and the old reason in the log" grep -q 'its file appeared or its deadline passed' "$LOGF"
 
+echo "=== 5a2. a producer recorded in another pid namespace that is gone wakes the issue at the next tick, not at the deadline (#1291) ==="
+foreignpark(){ gonepark "$1" "$2" 999999   # a lane's spec: its pid as ITS namespace saw it, the namespace recorded beside it
+  python3 - "$RUN_DIR/qpk-main-i$1.wait" "$3" <<'PY'
+import json, sys
+p, ns = sys.argv[1:]; d = json.load(open(p)); d.update({"pidns": ns, "pidns_init_start": 123456}); json.dump(d, open(p, "w"))
+PY
+}
+setup; JOB="$RUN_DIR/job"; mkdir -p "$JOB"; foreignpark 222 "$JOB/drive.out.rc" "pid:[4026539998]"
+snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABELS"
+quota_wake_tick
+assert_eq "$(edits)" "1" "the lane's pid namespace is gone (no process in it), no file: woken, not skipped as foreign_pidns"
+assert_eq "$(comments)" "1" "...with the 'job died' comment"
+assert_ok "...which names the sanctioned spawn" grep -q '^gh issue comment 222 .*harness-wait spawn' "$CALLS"
+
 echo "=== 5b. scripts/quota-park.sh itself: the handoff, one label edit, and the refusals ==="
 setup
 QB="$RUN_DIR/qbin"; QLOG="$RUN_DIR/qgh.log"; mkdir -p "$QB"; : > "$QLOG"
