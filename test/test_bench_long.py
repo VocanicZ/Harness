@@ -52,7 +52,7 @@ def grade(repo):
 
 def test_the_registry_knows_the_long_fixture_and_its_seed():
     fx = fixtures.load("long")
-    assert fixtures.names()[-1] == "long"
+    assert fixtures.names()[-2] == "long"
     assert (fx.name, fx.package, fx.cmd_env, fx.phases, fx.milestones, fx.change) == ("long", "tabula", "TABULA_CMD", False, False, None)
     assert fx.seed == os.path.join(LONG, "seed") and os.path.isdir(fx.seed)
     assert fx.brief == os.path.join(LONG, "brief.md") and fx.fuzz == os.path.join(LONG, "fuzz.py")

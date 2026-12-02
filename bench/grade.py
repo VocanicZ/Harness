@@ -4,6 +4,7 @@
     bench/grade.py REPO_DIR            # JSON fragment on stdout
     bench/grade.py REPO_DIR --fuzz-only [--arm-json RESULTS.json]   # only the fuzz fragment (a backfill)
     bench/grade.py REPO_DIR --fixture large [--phase pre|post] [--tests-only]   # another fixture (#592); a milestone
+    bench/grade.py REPO_DIR --fixture replay    # the upstream replay (#1290): the project's own tests, no build, no fuzz
 
 REPO_DIR is a checkout of a run's final default branch. It is copied (never modified) into a
 throwaway directory, built there with `pip install --target` (no network, no build isolation), and
@@ -120,13 +121,24 @@ def prepare(repo, work, fx=None):
     return mode, env, argv
 
 
+def prepare_replay(repo, work):
+    """The replay fixture runs the project's own tests inside a copy of the arm's repo (bench/replay.py), so there is
+    nothing to build: the runner is told where the repo is."""
+    copy = os.path.join(work, "repo")
+    shutil.copytree(repo, copy, symlinks=True, ignore=COPY_IGNORE)
+    env = dict(os.environ, BENCH_REPLAY_REPO=copy, PYTHONDONTWRITEBYTECODE="1")
+    env.pop("PYTHONPATH", None)
+    return "in-place", env, None
+
+
 def grade(repo, fx=None, phase="post", fuzz=True):
     fx = fx or fixture_of()
     work = tempfile.mkdtemp(prefix="bench-grade-")
     try:
         ids = run_runner(fx, "--list", os.path.join(work, "ids.json"), phase=phase)
         total = len(ids)
-        mode, env, argv = prepare(repo, work, fx)
+        mode, env, argv = prepare_replay(repo, work) if fx.replay else prepare(repo, work, fx)
+        fuzz = fuzz and not fx.replay
         details = {"install": mode, "tests": []}
         try:
             tests = run_runner(fx, "--run", os.path.join(work, "results.json"), env=env, cwd=work, phase=phase)
@@ -143,6 +155,8 @@ def grade(repo, fx=None, phase="post", fuzz=True):
 def fuzz_only(repo, fx=None):
     """Just the fuzz fragment for `repo` (a backfill of a run graded before bench/fuzz.py existed)."""
     fx = fx or fixture_of()
+    if fx.replay:
+        return {"error": "the replay fixture has no fuzz"}
     work = tempfile.mkdtemp(prefix="bench-grade-")
     try:
         _, env, argv = prepare(repo, work, fx)

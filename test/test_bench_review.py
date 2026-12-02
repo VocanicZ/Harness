@@ -178,7 +178,7 @@ def test_scores_are_merged_into_the_run_json_and_it_still_validates():
     spec = importlib.util.spec_from_file_location("bench_run", os.path.join(ROOT, "bench", "run.py"))
     run = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(run)
-    base = json.load(open(os.path.join(ROOT, "bench", "results", "run-20261106", "plain.json")))
+    base = json.load(open(os.path.join(ROOT, "bench", "archive", "results", "run-20261106", "plain.json")))
     assert run.validate(base) == []
     with tempfile.TemporaryDirectory() as tmp:
         repos = {"harness": make_repo(tmp, "h", True), "plain": make_repo(tmp, "p", False)}

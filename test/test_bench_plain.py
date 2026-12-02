@@ -50,6 +50,11 @@ with open(os.path.join(cfg, "projects", "p", sid + ".jsonl"), "a") as t:
     t.write(json.dumps({"type": "assistant", "timestamp": "2026-11-04T10:00:0%dZ" % (n % 10),
                         "effort": "medium", "message": {"id": "m%d" % n, "model": "claude-opus-5-5",
                                     "usage": {"input_tokens": 100, "output_tokens": 1000}, "content": []}}) + "\n")
+if action == "hang":   # a turn that is still running when the crash test kills it (#1290)
+    import time
+    time.sleep(2)
+    print(json.dumps({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "working"}]}}), flush=True)
+    time.sleep(300)
 if action == "commit":
     g = ["git", "-c", "user.name=fake", "-c", "user.email=f@x"]
     open("pennywise.py", "a").write("# turn %d\n" % n)
@@ -106,6 +111,28 @@ def with_plain(plan, init=None):
         wrapped.__name__ = fn.__name__
         return wrapped
     return deco
+
+
+@with_plain(["hang|", "commit|All done, pushed to main."])
+def test_the_crash_test_kills_a_turn_once_and_resumes_the_same_session(p):   # #1290
+    r = p.run("--crash-at-secs", "1")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    res = p.result()
+    assert tb.bench_run.validate(res) == [] and (res["status"], res["error"]) == ("ok", None), res
+    assert res["counts"] == {"continue_replies": 0, "commits": 1, "crashes": 1}, res["counts"]
+    calls = p.calls()
+    assert len(calls) == 2, calls
+    sid = open(os.path.join(p.fd, "sid")).read().strip()
+    assert "--resume" not in calls[0]["argv"] and calls[1]["argv"][calls[1]["argv"].index("--resume") + 1] == sid
+    assert calls[1]["prompt"] == plain.CONTINUE_REPLY, "the resume carries the scripted line, and is not counted as a continue reply"
+    log = open(p.logs("run.log")).read()
+    assert log.count("crash test: the arm is killed now and resumed") == 1
+
+
+@with_plain(["commit|All done, pushed to main."])
+def test_no_crash_time_means_no_crash(p):   # #1290
+    assert p.run().returncode == 0
+    assert "crashes" not in p.result()["counts"]
 
 
 @with_plain(["none|I built the parser. Want me to carry on with the CLI?", "commit|All done, pushed to main."])
@@ -271,6 +298,27 @@ def test_launch_argv_and_isolation_units():
     assert plain.isolation(CLEAN)[1] == []
     assert plain.isolation({})[1] == []
     assert plain.isolation(dict(CLEAN, skills=["a"], mcp_servers=["m"]))[1] == ["1 skills", "1 mcp servers"]
+
+
+def test_delivered_ignores_the_sessions_own_untracked_claude_dir_but_not_other_untracked_files():
+    """#1290: the replay clone showed `?? .claude/`, delivered() read it as dirty and the run burned 52 continue replies."""
+    import subprocess, tempfile
+    def git(cwd, *a):
+        subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    with tempfile.TemporaryDirectory() as d:
+        origin, clone = os.path.join(d, "o.git"), os.path.join(d, "c")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", clone], check=True)
+        git(clone, "remote", "add", "origin", origin)
+        for n in ("seed", "work"):
+            open(os.path.join(clone, n + ".txt"), "w").write(n)
+            git(clone, "add", "-A"); git(clone, "commit", "-qm", n)
+        git(clone, "push", "-q", "origin", "main")
+        assert plain.delivered(clone) is True
+        os.makedirs(os.path.join(clone, ".claude")); open(os.path.join(clone, ".claude", "settings.local.json"), "w").write("{}")
+        assert plain.delivered(clone) is True, "an untracked .claude/ is the session's, not undelivered work"
+        open(os.path.join(clone, "scratch.py"), "w").write("x")
+        assert plain.delivered(clone) is False, "any other untracked file is still undelivered work"
 
 
 if __name__ == "__main__":

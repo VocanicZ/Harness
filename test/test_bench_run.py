@@ -828,10 +828,10 @@ def test_usage_errors_spell_a_form_feed_and_u2028_as_vis_does():   # #899
 def test_fixture_choice_error_spells_a_form_feed_and_u2028_as_vis_does():   # #912
     for ch, esc in (("\x0c", "\\u000c"), ("\u2028", "\\u2028")):
         r = subprocess.run([sys.executable, RUN, "stub", "--fixture", f"p{ch}"], capture_output=True, text=True)
-        assert r.returncode == 2 and f"invalid choice: 'p{esc}' (choose from pennywise, medium, large, long)" in r.stderr, (r.returncode, r.stderr)
+        assert r.returncode == 2 and f"invalid choice: 'p{esc}' (choose from pennywise, medium, large, long, replay)" in r.stderr, (r.returncode, r.stderr)
         assert ch not in r.stderr and "\\x0c" not in r.stderr, repr(r.stderr)
     r = subprocess.run([sys.executable, RUN, "stub", "-h"], capture_output=True, text=True)
-    assert "--fixture {pennywise,medium,large,long}" in r.stdout, r.stdout
+    assert "--fixture {pennywise,medium,large,long,replay}" in r.stdout, r.stdout
     assert bench_run.parse_args(["stub", "--fixture", "large"]).fixture == "large"
 
 
@@ -1038,7 +1038,7 @@ def test_figures_check_re_measures_every_runs_logs_in_a_batch(e):
     assert subprocess.run(fig, capture_output=True, text=True).returncode == 0
     ok = subprocess.run(fig + ["--check"], capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
-    text = open(os.path.join(e.d, "bench", "RESULTS.md")).read()   # the full log (#1194)
+    text = open(os.path.join(e.d, "bench", "archive", "RESULTS.md")).read()   # the full log (#1194)
     assert "| stub | n=2 |" in text and "$5.00 ($4.00–$6.00)" in text, text   # sub-agents double each run's price
     shutil.rmtree(os.path.join(e.results, "t1", "stub.runs", "run-02.logs", "transcripts", "0-stub-session"))
     bad = subprocess.run(fig + ["--check"], capture_output=True, text=True)

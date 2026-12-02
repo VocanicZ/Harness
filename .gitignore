@@ -12,3 +12,5 @@ __pycache__/
 .claude/
 # release archives carry VERSION (harness release writes it); a dev checkout never commits one (#277)
 /VERSION
+bench/fixture-replay/seed/
+bench/fixture-replay/reference/

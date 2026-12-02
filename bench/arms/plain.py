@@ -24,6 +24,10 @@ first message. `claude -p` ends a turn when the session stops; if the work is no
 message does not end in a question AND the work is delivered: the clone is clean, HEAD is on origin/main and
 there is at least one commit past the brief. The reply count lands in the results as counts.continue_replies,
 the commits on the default branch (past the seed) as counts.commits.
+
+THE CRASH TEST (#1290). With `--crash-at-secs S` the runner's Ctx.crash_due() fires once, S seconds in: the running
+turn's claude is SIGKILLed (counts.crashes), and the same session is resumed with `claude --resume` and the continue
+reply, which is not counted as a continue reply.
 """
 import importlib.util, json, os, shlex, subprocess
 
@@ -99,7 +103,9 @@ def commits_past_seed(clone):
 
 def delivered(clone):
     """The work is handed over: clean tree, HEAD == origin/main, a commit past the seed."""
-    if _git(clone, "status", "--porcelain")[1]:
+    # `.claude/` is the session's own state in the clone (a repo whose .gitignore does not name it, like the replay's networkx,
+    # shows it as untracked): never the agent's undelivered work. Without this the replay run never read as done (#1290).
+    if _git(clone, "status", "--porcelain", "--", ".", ":(exclude).claude")[1]:
         return False
     _git(clone, "fetch", "origin", "main")
     (r1, head), (r2, remote) = _git(clone, "rev-parse", "HEAD"), _git(clone, "rev-parse", "origin/main")
@@ -128,6 +134,10 @@ def turn(ctx, claude, prompt, session, n, st, registered, config_dir=None):
             if ctx.change_due() and out["session"]:   # the user types the change into the running session (#592)
                 out["interrupted"] = True
                 p.terminate()
+                break
+            if out["session"] and ctx.crash_due():   # the crash test (#1290): SIGKILL, no clean exit; the next turn resumes
+                out["crashed"] = True
+                p.kill()
                 break
             try:
                 ev = json.loads(line)
@@ -181,6 +191,10 @@ def run(ctx):
             session = t["session"]
             if ctx.stop.is_set():
                 break
+            if t.get("crashed"):   # killed on purpose: `claude --resume` the same session, which is not a continue reply
+                ctx.log(f"turn {n}: killed by the crash test; resuming session {session}")
+                prompt = CONTINUE_REPLY
+                continue
             interrupted, res = bool(t.get("interrupted")), t["result"]
             if not interrupted:
                 if res is None or res.get("is_error"):
