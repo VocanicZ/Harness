@@ -1,0 +1,41 @@
+{
+  "bn65280": {
+    "sessions": 16,
+    "tokens": {},
+    "issues_closed": 12,
+    "prds_closed": 1,
+    "retries": 0,
+    "lanes": {
+      "VocanicZ/bench-replay-1290-harness3-harness-3": {
+        "claims": 16,
+        "workers": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    },
+    "hold_minutes": 0.0,
+    "rtdd": {
+      "calls": {
+        "--version": 10,
+        "which": 47,
+        "explain": 3
+      },
+      "which": 47,
+      "changed_nodes": 1480,
+      "round1": 3102,
+      "round2": 4346,
+      "stale_graph": 0,
+      "graph_sources": {
+        "scanner": 49
+      },
+      "wall_ms": 83320,
+      "selective": 46,
+      "full_suite": 1,
+      "backfilled": 0,
+      "selective_share": 0.98
+    },
+    "model_mismatches": []
+  }
+}

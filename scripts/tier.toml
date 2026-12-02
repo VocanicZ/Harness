@@ -38,6 +38,11 @@ fleet_minutes_per_criterion = 2
 fleet_usd_base         = 2.50
 fleet_usd_per_criterion = 0.30
 
+# REPLAY BENCH (#1290, PRD #1272): bench/README.md. One real project (networkx, 36 upstream changes, a repo over
+# 1M tokens), 3 runs a side. Plain: median 54m, $14.27; harness-3: median 58m, $18.52; plain delivered more of the
+# hidden tests, and no run's context passed 166k tokens. NO limit below moved: crossover.py moves a limit only
+# with 5 runs a side, and a single fixture of 3 is indicative. Pointer for the next rerun: 36 changes (min_criteria
+# is 16) were done by one plain session in 37-101 minutes (min_unattended_minutes is 120).
 # --- calibration:start (bench/crossover.py writes this block) ---
 # measured by #621 from: small=run-20261110, medium=run-20261111-medium
 # Quality (Harness matches or beats plain): not reached at a size with 5 runs a side.

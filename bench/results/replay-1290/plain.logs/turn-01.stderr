@@ -1,0 +1,1 @@
+Background tasks still running 10m after the last turn (subagent "Connectivity/flow 3,7,8,10,23,32", subagent "Community Leiden/Louvain 04,06"); stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.

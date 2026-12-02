@@ -1,0 +1,8 @@
+{
+  "state_dir": "/home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone/.harness",
+  "harness_home": "/home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/harness-home",
+  "prefix": "bn91dec",
+  "workers": 3,
+  "repo": "VocanicZ/bench-replay-1290-harness3c-harness-3",
+  "stop": "harness stop --state-dir /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone/.harness"
+}

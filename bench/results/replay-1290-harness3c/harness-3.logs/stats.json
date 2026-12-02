@@ -1,0 +1,41 @@
+{
+  "bn91dec": {
+    "sessions": 5,
+    "tokens": {},
+    "issues_closed": 2,
+    "prds_closed": 1,
+    "retries": 1,
+    "lanes": {
+      "VocanicZ/bench-replay-1290-harness3c-harness-3": {
+        "claims": 5,
+        "workers": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    },
+    "hold_minutes": 0.0,
+    "rtdd": {
+      "calls": {
+        "--version": 3,
+        "which": 3,
+        "explain": 5
+      },
+      "which": 3,
+      "changed_nodes": 256,
+      "round1": 753,
+      "round2": 611,
+      "stale_graph": 0,
+      "graph_sources": {
+        "scanner": 8
+      },
+      "wall_ms": 13710,
+      "selective": 3,
+      "full_suite": 0,
+      "backfilled": 0,
+      "selective_share": 1.0
+    },
+    "model_mismatches": []
+  }
+}

@@ -1,0 +1,21 @@
+2026-12-02T05:40:01Z $ gh api user -q .login -> 0
+2026-12-02T05:40:01Z run replay-1290-harness3c arm harness-3 repo VocanicZ/bench-replay-1290-harness3c-harness-3
+2026-12-02T05:40:06Z $ gh repo create VocanicZ/bench-replay-1290-harness3c-harness-3 --private --description benchmark run: deleted after -> 0
+2026-12-02T05:40:07Z $ gh api -X PUT repos/VocanicZ/bench-replay-1290-harness3c-harness-3/actions/permissions -F enabled=false -> 0
+2026-12-02T05:40:09Z $ gh repo clone VocanicZ/bench-replay-1290-harness3c-harness-3 /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone -> 0
+2026-12-02T05:40:10Z $ git -c user.name=bench -c user.email=bench@localhost checkout -B main -> 0
+2026-12-02T05:40:10Z $ git add -A -> 0
+2026-12-02T05:40:11Z $ git -c user.name=bench -c user.email=bench@localhost commit -m brief -> 0
+2026-12-02T05:40:15Z $ git push -u origin main -> 0
+2026-12-02T05:40:15Z isolated claude config /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/claude-config (login: /home/claude/.claude-switch/accounts/main/.credentials.json); engine skills 19
+2026-12-02T05:50:36Z crash test: the arm is killed now and resumed
+2026-12-02T05:50:36Z crash test: killed 5 fleet processes and sessions
+2026-12-02T05:51:53Z $ /home/claude/harness-dev/.harness/bench-1290/src-r4/bin/harness start --recover --state-dir /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone/.harness -> 0
+2026-12-02T06:37:44Z every PRD is closed while the front door still runs: ending its turn
+2026-12-02T06:37:48Z every PRD is closed: done
+2026-12-02T06:37:48Z $ /home/claude/harness-dev/.harness/bench-1290/src-r4/bin/harness stop --state-dir /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone/.harness -> 0
+2026-12-02T06:37:48Z $ /home/claude/harness-dev/.harness/bench-1290/src-r4/bin/harness stats --json --state-dir /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/clone/.harness -> 0
+2026-12-02T06:37:56Z $ gh repo clone VocanicZ/bench-replay-1290-harness3c-harness-3 /home/claude/harness-dev/.harness/bench-1290/tmp/bench-run-pdn7dvn3/graded -> 0
+2026-12-02T06:39:08Z grade -> 0
+2026-12-02T06:39:09Z $ gh repo delete VocanicZ/bench-replay-1290-harness3c-harness-3 --yes -> 0
+2026-12-02T06:39:09Z repo deleted: True

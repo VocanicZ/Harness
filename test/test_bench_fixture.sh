@@ -108,7 +108,8 @@ echo "=== nothing hidden or reference is reachable from the brief or any run scr
 # they run on the host, outside the arm's checkout. bench/results/ is recorded output (raw agent transcripts), scanned below.
 BAD="$(cd "$ROOT" && grep -rnE 'fixture(-large)?/(hidden|reference|shape|notes)|run_hidden|test_hidden|shape\.json' bench/run.py bench/armlib.py bench/arms bench/aggregate.py bench/quality.py bench/testcov.py 2>/dev/null || true)"
 assert_eq "$BAD" "" "run.py, armlib.py and the arms never name a fixture's hidden tests, reference or shape file"
-BAD="$(cd "$ROOT" && grep -rlE 'fixture(-large)?/(hidden|reference)|run_hidden|bench/fixture|test_hidden' bench/results bench/archive/results 2>/dev/null || true)"
+BAD="$(cd "$ROOT" && grep -rlE 'fixture(-large)?/(hidden|reference)|run_hidden|bench/fixture|test_hidden([^_a-zA-Z]|$)' bench/results bench/archive/results 2>/dev/null || true)"
+# (test_hidden followed by a word character is a networkx test id such as test_hidden_edges in the replay's grade output, not the hidden-test file)
 assert_eq "$BAD" "" "recorded bench results (raw transcripts, logs) never touched the hidden tests or the reference"
 BAD="$(cd "$ROOT" && grep -rnE 'bench/fixture|fixture(-large)?/(hidden|reference)|run_hidden' bin scripts skill prompts plugins docs install.sh update.sh 2>/dev/null | grep -vE 'bench/fixture/brief\.md' || true)"
 assert_eq "$BAD" "" "engine, skills, prompts, docs: no reference to the hidden tests or reference"
