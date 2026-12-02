@@ -300,6 +300,27 @@ def test_launch_argv_and_isolation_units():
     assert plain.isolation(dict(CLEAN, skills=["a"], mcp_servers=["m"]))[1] == ["1 skills", "1 mcp servers"]
 
 
+def test_delivered_ignores_the_sessions_own_untracked_claude_dir_but_not_other_untracked_files():
+    """#1290: the replay clone showed `?? .claude/`, delivered() read it as dirty and the run burned 52 continue replies."""
+    import subprocess, tempfile
+    def git(cwd, *a):
+        subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    with tempfile.TemporaryDirectory() as d:
+        origin, clone = os.path.join(d, "o.git"), os.path.join(d, "c")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", clone], check=True)
+        git(clone, "remote", "add", "origin", origin)
+        for n in ("seed", "work"):
+            open(os.path.join(clone, n + ".txt"), "w").write(n)
+            git(clone, "add", "-A"); git(clone, "commit", "-qm", n)
+        git(clone, "push", "-q", "origin", "main")
+        assert plain.delivered(clone) is True
+        os.makedirs(os.path.join(clone, ".claude")); open(os.path.join(clone, ".claude", "settings.local.json"), "w").write("{}")
+        assert plain.delivered(clone) is True, "an untracked .claude/ is the session's, not undelivered work"
+        open(os.path.join(clone, "scratch.py"), "w").write("x")
+        assert plain.delivered(clone) is False, "any other untracked file is still undelivered work"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

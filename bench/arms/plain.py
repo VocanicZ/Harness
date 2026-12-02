@@ -103,7 +103,9 @@ def commits_past_seed(clone):
 
 def delivered(clone):
     """The work is handed over: clean tree, HEAD == origin/main, a commit past the seed."""
-    if _git(clone, "status", "--porcelain")[1]:
+    # `.claude/` is the session's own state in the clone (a repo whose .gitignore does not name it, like the replay's networkx,
+    # shows it as untracked): never the agent's undelivered work. Without this the replay run never read as done (#1290).
+    if _git(clone, "status", "--porcelain", "--", ".", ":(exclude).claude")[1]:
         return False
     _git(clone, "fetch", "origin", "main")
     (r1, head), (r2, remote) = _git(clone, "rev-parse", "HEAD"), _git(clone, "rev-parse", "origin/main")
