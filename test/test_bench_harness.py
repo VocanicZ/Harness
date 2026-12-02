@@ -600,6 +600,21 @@ def test_the_crash_test_kills_the_fleet_once_and_start_recover_brings_it_back(a)
     assert "crash test: killed" in open(os.path.join(a.e.results, "t1", "harness.logs", "run.log")).read()
 
 
+@with_arm(["start-hang|never ends"], extra_env=dict(HOST, FAKE_HANG_FIRST="1"))
+def test_the_crash_test_fires_while_the_front_door_is_still_in_its_first_turn(a):   # #1290
+    # the /harness session babysits the whole run inside one turn: the crash used to wait for a poll loop it never reached
+    t0 = time.time()
+    p = a.run("harness", "--crash-at-secs", "1")
+    assert p.returncode == 0, (p.stdout, p.stderr, a.why())
+    r = a.result()
+    assert r["status"] == "ok" and r["counts"]["crashes"] == 1 and r["counts"]["fleet_restarts"] == 1, r
+    assert time.time() - t0 < 50, "the crash and its recovery happened inside the front door's 60 s turn"
+    assert len(a.front_calls()) == 1, "one front-door turn spanned the crash"
+    starts = calls_of(a, "start")
+    assert [s["args"] for s in starts] == [["start"], ["start", "--recover"]], starts
+    assert "crash test: killed" in open(os.path.join(a.e.results, "t1", "harness.logs", "run.log")).read()
+
+
 @with_arm(["start-restart|ok"])
 def test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded(a):
     p = a.run("harness")

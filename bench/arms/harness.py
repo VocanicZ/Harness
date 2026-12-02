@@ -305,10 +305,22 @@ def register_lane_transcripts(ctx, fleet, st, seen):
             ctx.add_transcripts(tr)
 
 
-def watch_front(ctx, p, poll, out):
+def watch_front(ctx, p, poll, out, fleet=None):
     """#1244: end front-door turn `p` once every PRD of the run repo is closed (the fleet is done; whatever the front
-    door still waits for is not the work). Runs until `p` exits; sets out["ended"] when it ended the turn."""
+    door still waits for is not the work). Runs until `p` exits; sets out["ended"] when it ended the turn.
+    #1290: with `fleet`, the crash test also fires from here: the /harness session may babysit the whole run inside one
+    turn, so the poll loop after the turn would never see the crash time. After the crash, a fleet still down after two
+    polls is brought back with `harness start --recover`, the arm's own recovery, whatever the front door does."""
+    down = 0
     while p.poll() is None and not ctx.stop.is_set():
+        if fleet is not None and ctx.counts.get("crashes"):
+            down = 0 if fleet.live_pids() else down + 1
+            if down >= 2 and ctx.counts.get("fleet_restarts", 0) < MAX_RESTARTS:
+                ctx.count("fleet_restarts")
+                fleet.cmd("start", "--recover")
+                down = 0
+        elif fleet is not None and fleet.live_pids() and ctx.crash_due():
+            fleet.crash()
         try:
             total, open_prds, _, _ = board(ctx.repo)
         except Exception as e:   # a gh blip is not a reason to end anything
@@ -337,7 +349,7 @@ def front_turn(ctx, fleet, claude, prompt, session, n, st, registered, poll=None
         p.stdin.write(prompt)
         p.stdin.close()
         if poll is not None:
-            threading.Thread(target=watch_front, args=(ctx, p, poll, out), daemon=True).start()
+            threading.Thread(target=watch_front, args=(ctx, p, poll, out, fleet), daemon=True).start()
         for line in p.stdout:
             stream.write(line)
             try:
