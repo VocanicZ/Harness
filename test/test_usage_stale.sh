@@ -136,8 +136,13 @@ drop "$(_usage_dir)" main 70 $(( 30 * 3600 ))
 drop "$FLEETS_SIB/usage" main 91 120
 touch -d "@$(( now - 30 * 3600 ))" "$(_usage_dir)/main.json"
 age="$(one_readings | head -1 | cut -f5)"
-assert_ok "one_readings age is the sibling's (≈120s), not our drop's mtime (30h): got '$age'" \
-  bash -c '[[ "'"$age"'" =~ ^[0-9]+$ ]] && (( '"$age"' >= 100 && '"$age"' <= 200 ))'
+# The sibling's drop was written `at = now - 120` where $now was taken when this file started, and one_readings subtracts the
+# clock at ITS call: the age is 120s PLUS everything this file has run since (a fork costs ten times as much in Git Bash: 253 on
+# winsma, #1295). The point is which clock it reads: the sibling's `at` (~120s + elapsed) and not our drop's mtime (30h = 108000s),
+# so the bound is the elapsed time, with a minute of slack, not a fixed 200.
+elapsed=$(( $(date +%s) - now ))
+assert_ok "one_readings age is the sibling's (120s + ${elapsed}s run so far), not our drop's mtime (30h): got '$age'" \
+  bash -c '[[ "'"$age"'" =~ ^[0-9]+$ ]] && (( '"$age"' >= 100 && '"$age"' <= 120 + '"$elapsed"' + 60 ))'
 assert_eq "$(one_readings | head -1 | cut -f1-4 | cut -f1-3)" "$(printf 'main\tseven_day\t91')" "one_readings still reports the winning reading"
 assert_eq "$(one_readings | head -1 | awk -F'\t' '{print NF}')" "6" "one_readings keeps its 6 columns"
 

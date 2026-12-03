@@ -26,7 +26,7 @@ every added one: the same shape as test/test_bench_fixture.sh, run through bench
 minutes; `test/test_bench_replay.py` runs the same code on a tiny synthetic upstream, offline. Stdlib only (the project's
 own test requirements are installed into a venv by `ensure_python`).
 """
-import argparse, ast, gzip, json, os, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+import argparse, ast, gzip, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, time, xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixture-replay")
@@ -43,21 +43,59 @@ def git(repo, *args, check=True):
     return p.stdout
 
 
+def rmtree(path, ignore_errors=False):
+    """shutil.rmtree that survives Windows: a read-only file is made writable and retried, and a file another process still
+    holds open (PermissionError) is retried for a few seconds. POSIX removes in one pass, as shutil.rmtree does."""
+    def fix(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    kw = {"onexc": fix} if sys.version_info >= (3, 12) else {"onerror": fix}
+    tries = 8 if os.name == "nt" else 1
+    for i in range(tries):
+        try:
+            shutil.rmtree(path, **kw)
+            return
+        except OSError as exc:
+            if i == tries - 1 or isinstance(exc, FileNotFoundError):
+                if ignore_errors:
+                    return
+                raise
+            time.sleep(0.25 * (i + 1))
+
+
 def archive(repo, rev, dest):
-    """The tree of `rev` in `dest` (no .git)."""
-    shutil.rmtree(dest, ignore_errors=True)
+    """The tree of `rev` in `dest` (no .git). Extracted with tarfile: no `tar` binary (Windows' bsdtar reads \\.\tape0 when it
+    is not told `-f -`), and a symlink the platform cannot create is skipped."""
+    rmtree(dest, ignore_errors=True)
     os.makedirs(dest)
-    tar = subprocess.Popen(["git", "-C", repo, "archive", rev], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", dest], stdin=tar.stdout, check=True)
-    tar.stdout.close()
-    if tar.wait():
-        raise RuntimeError("git archive %s failed" % rev)
+    with subprocess.Popen(["git", "-C", repo, "archive", rev], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                for member in tf:
+                    try:
+                        tf.extract(member, dest, **({"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}))
+                    except OSError:
+                        if os.name != "nt" or not (member.issym() or member.islnk()):
+                            raise
+            while proc.stdout.read(65536):   # the archive's padding: git must not block on a pipe nobody reads
+                pass
+            torn = None
+        except tarfile.TarError as exc:
+            proc.kill()
+            torn = exc
+        except BaseException:
+            proc.kill()
+            raise
+        err = " ".join(proc.stderr.read().decode("utf-8", "replace").split())[:300]
+    if torn or proc.returncode:
+        raise RuntimeError("git archive %s failed: %s" % (rev, err or torn or "exit %s" % proc.returncode))
     for base, dirs, names in os.walk(dest):   # a link that points nowhere cannot be copied or committed: drop it
         for n in dirs + names:
             full = os.path.join(base, n)
             if os.path.islink(full) and not os.path.exists(full):
                 os.unlink(full)
-    shutil.rmtree(os.path.join(dest, ".github"), ignore_errors=True)   # a private bench repo takes no workflow files
+    rmtree(os.path.join(dest, ".github"), ignore_errors=True)   # a private bench repo takes no workflow files
 
 
 def is_test_path(path, package):
@@ -95,6 +133,11 @@ def classify(repo, base, end, package):
 
 
 # --- the project's environment and pytest ------------------------------------------
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
 def ensure_python(cache):
     """A python with the project's test requirements (fixture-replay/requirements.txt): $BENCH_REPLAY_PYTHON, else a
     venv in the cache made once (uv when there is one, else venv + pip)."""
@@ -104,10 +147,10 @@ def ensure_python(cache):
     py = os.path.join(venv, "Scripts" if os.name == "nt" else "bin", "python")
     marker = os.path.join(venv, ".requirements-installed")
     req = os.path.join(FIXTURE, "requirements.txt")
-    want = open(req, encoding="utf-8").read() if os.path.isfile(req) else ""
-    if os.path.isfile(py) and os.path.isfile(marker) and open(marker, encoding="utf-8").read() == want:
+    want = _read(req) if os.path.isfile(req) else ""
+    if os.path.isfile(py) and os.path.isfile(marker) and _read(marker) == want:
         return py
-    shutil.rmtree(venv, ignore_errors=True)
+    rmtree(venv, ignore_errors=True)
     os.makedirs(cache, exist_ok=True)
     uv = shutil.which("uv")
     if uv:
@@ -213,7 +256,7 @@ def split_ids(a, b, c):
 def write_hidden(root, added, regression, dropped, own, package, files_from):
     """hidden/files (the end tree's test files), hidden/expected.json.gz: ids named as the runner lists them."""
     hidden = os.path.join(root, "hidden")
-    shutil.rmtree(os.path.join(hidden, "files"), ignore_errors=True)
+    rmtree(os.path.join(hidden, "files"), ignore_errors=True)
     for rel in files_from:
         dest = os.path.join(hidden, "files", rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -335,7 +378,7 @@ def build(cache, root=FIXTURE, keep_tests=False):
         doc = write_hidden(root, added, regression, dropped, own, package, files)
         write_brief(root, m, issues, added)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        rmtree(work, ignore_errors=True)
     print("replay: %d issues, %d test files, %d added, %d regression, %d dropped" %
           (len(issues), len(files), len(doc["added"]), len(doc["regression"]), len(doc["dropped"])))
     return doc
@@ -373,7 +416,9 @@ def list_ids(root=FIXTURE):
 def run_ids(out, repo=None, root=FIXTURE, py=None, cache=None):
     """Lay the hidden test files over a COPY of the arm's repo, run the suite, and report one entry per expected id."""
     m = load_manifest(root)
-    repo = repo or os.environ["BENCH_REPLAY_REPO"]
+    repo = repo or os.environ.get("BENCH_REPLAY_REPO")
+    if not repo:
+        raise RuntimeError("BENCH_REPLAY_REPO is not set: say which repo the hidden tests run against")
     py = py or ensure_python(cache or default_cache())
     work = tempfile.mkdtemp(prefix="replay-grade-")
     try:
@@ -387,7 +432,7 @@ def run_ids(out, repo=None, root=FIXTURE, py=None, cache=None):
                 shutil.copyfile(os.path.join(base, n), os.path.join(tree, rel))
         got = run_pytest(py, tree, m["package"], os.path.join(work, "r.xml"))
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        rmtree(work, ignore_errors=True)
     results = []
     for tid in list_ids(root):
         st = got.get(plain_id(tid), "missing")
@@ -400,7 +445,7 @@ def run_ids(out, repo=None, root=FIXTURE, py=None, cache=None):
 
 def runner_main(argv, root=FIXTURE):
     """run_hidden.py's protocol (bench/grade.py run_runner): `--list OUT` the ids, `--run OUT` their results."""
-    if len(argv) < 2 or argv[0] not in ("--list", "--run"):
+    if len(argv) < 2 or argv[0] not in ("--list", "--run") or not argv[1]:
         print("usage: run_hidden.py --list OUT | --run OUT [--phase P]", file=sys.stderr)
         return 2
     if argv[0] == "--list":
@@ -440,18 +485,41 @@ def selftest(cache, root=FIXTURE):
     return not problems, problems
 
 
-def main(argv=None):
+def _arg(value):
+    """A repo, ref, package or file argument: not empty, and not a flag git or a file open could take for an option."""
+    if not value or value.startswith("-"):
+        raise argparse.ArgumentTypeError("%r is not a usable value (empty, or it starts with '-')" % value)
+    return value
+
+
+def _dir(value):
+    """A cache directory: not empty; absolute, so `git clone URL <cache>/repo` never reads it as an option."""
+    if not value:
+        raise argparse.ArgumentTypeError("the cache directory is empty")
+    return os.path.abspath(value)
+
+
+def _parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("select"); s.add_argument("repo"); s.add_argument("base"); s.add_argument("--end", default="origin/main")
-    s.add_argument("--package", default="networkx")
+    s = sub.add_parser("select"); s.add_argument("repo", type=_arg); s.add_argument("base", type=_arg)
+    s.add_argument("--end", default="origin/main", type=_arg)
+    s.add_argument("--package", default="networkx", type=_arg)
     for name in ("build", "selftest"):
         p = sub.add_parser(name)
-        p.add_argument("--cache", default=default_cache())
-    i = sub.add_parser("issues"); i.add_argument("repo"); i.add_argument("prs"); i.add_argument("--package", default="networkx")
+        p.add_argument("--cache", default=default_cache(), type=_dir)
+    i = sub.add_parser("issues"); i.add_argument("repo", type=_arg); i.add_argument("prs", type=_arg)
+    i.add_argument("--package", default="networkx", type=_arg)
     sub.add_parser("rebrief")
-    h = sub.add_parser("hidden"); h.add_argument("mode", choices=("--list", "--run")); h.add_argument("out")
-    a = ap.parse_args(argv)
+    h = sub.add_parser("hidden", help="the runner protocol: hidden --list OUT | --run OUT")
+    g = h.add_mutually_exclusive_group(required=True)
+    g.add_argument("--list", metavar="OUT", type=_arg, help="write the hidden test ids to OUT")
+    g.add_argument("--run", metavar="OUT", type=_arg, help="run the hidden tests, write their results to OUT")
+    return ap
+
+
+def _main(argv=None):
+    a = _parser().parse_args(argv)
     if a.cmd == "select":
         for i, c in enumerate(classify(a.repo, a.base, a.end, a.package)):
             print(i, c["sha"][:8], c["date"], "B" if c["behavior"] else ".", "T" if c["tests"] else ".", c["title"][:80])
@@ -474,7 +542,47 @@ def main(argv=None):
     if a.cmd == "selftest":
         os.makedirs(a.cache, exist_ok=True)
         return 0 if selftest(a.cache)[0] else 1
-    return runner_main([a.mode, a.out])
+    return runner_main(["--list", a.list] if a.list else ["--run", a.run])
+
+
+def _mute_stdout():
+    """Point stdout at the null device, so what its buffer still holds is not flushed (and reported) again at exit."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def cli(fn, *args, **kw):
+    """fn(*args) as a command: its return code; an error a user can cause (a git or file failure, a stdout that cannot be
+    written, a bad json file) is one `replay: ...` line on stderr and status 1, never a traceback. A closed pipe is quiet."""
+    try:
+        rc = fn(*args, **kw)
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:
+        _mute_stdout()
+        return 1
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        if _stdout_failed():
+            _mute_stdout()
+        msg = " ".join(str(exc).split())[:400] or type(exc).__name__
+        if isinstance(exc, KeyError):
+            msg = "missing key %s" % msg
+        print("replay: %s" % msg, file=sys.stderr)
+        return 1
+
+
+def _stdout_failed():
+    try:
+        sys.stdout.flush()
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def main(argv=None):
+    return cli(_main, argv)
 
 
 if __name__ == "__main__":

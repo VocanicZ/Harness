@@ -162,10 +162,10 @@ def test_run_20261106_recomputes_at_list_prices():
     spec.loader.exec_module(br)
     st = fc.st
     for arm, want in (("harness", 6.2625), ("plain", 0.6428)):
-        d = os.path.join(root, "bench", "results", "run-20261106", arm + ".logs", "transcripts")
+        d = os.path.join(root, "bench", "archive", "results", "run-20261106", arm + ".logs", "transcripts")
         got = br.measure(fc, st, sorted(glob.glob(os.path.join(d, "*.jsonl"))))["cost_usd"]
         assert abs(got - want) < 1e-3, (arm, got)
-        committed = json.load(open(os.path.join(root, "bench", "results", "run-20261106", arm + ".json")))
+        committed = json.load(open(os.path.join(root, "bench", "archive", "results", "run-20261106", arm + ".json")))
         assert abs(committed["cost_usd"] - got) < 1e-3, (arm, "committed result is stale", committed["cost_usd"])
 
 

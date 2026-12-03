@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 1200
+# (#1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at the default 600 under the full Windows suite; isolated winsma run 317s, windows-1279-A log)
 # test_hermetic_engine_1.sh — slice 1 of 4 of the fifth seam of test_hermetic.sh (#434; #608: split out of it, so each file finishes under the
 # per-test cap on Windows): every test that runs update.sh or `harness update` passes on a host whose ~/.harness/engine is a release symlink,
 # leaves that host exactly as it was, and never reaches github.com.

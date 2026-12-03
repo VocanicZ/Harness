@@ -183,7 +183,9 @@ PY
 }
 setup; JOB="$RUN_DIR/job"; mkdir -p "$JOB"; foreignpark 222 "$JOB/drive.out.rc" "pid:[4026539998]"
 snap "222:ready-for-agent,waiting-quota"; printf 'waiting-quota\n' > "$LIVELABELS"
-quota_wake_tick
+# an empty /proc of its own (HARNESS_PROC_ROOT): no process is in the namespace on any host, and a host with no pid namespaces
+# (Windows, macOS) has no real /proc whose emptiness could be read
+mkdir -p "$RUN_DIR/emptyproc"; HARNESS_PROC_ROOT="$(native_path "$RUN_DIR/emptyproc")" quota_wake_tick
 assert_eq "$(edits)" "1" "the lane's pid namespace is gone (no process in it), no file: woken, not skipped as foreign_pidns"
 assert_eq "$(comments)" "1" "...with the 'job died' comment"
 assert_ok "...which names the sanctioned spawn" grep -q '^gh issue comment 222 .*harness-wait spawn' "$CALLS"
