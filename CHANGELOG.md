@@ -4,6 +4,12 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### The Windows full-suite run lists each file's time, and a script checks the cap markers against it (#1298)
+
+- `test/smoke/winsma/suite.sh` always lists run.sh's `TIME:` lines in its log, not only under `HX_VERBOSE=1`. `scripts/windows-caps.sh <log>` compares each `# harness-test-timeout-windows:` marker with the file's time there: it names a marker to raise (time over half the cap), one to lower (marker over 6x the time), and a marker-less file the cap ended (a hang). The PRD review runs it after the Windows suite and files the rows.
+- `test/run.sh` prints `HELD:` lines when the cap ends a file: the git lock files and the processes under that file's scratch dir, so a hang such as `test_lane_git.sh` at 600 s in the full suite shows what held it instead of getting a marker.
+- The markers themselves are unchanged: a full Windows run takes about 21 hours and cannot be held inside a lane, so the full-suite comparison happens in the PRD review's run.
+
 ### The replay bench builds on Windows, the Windows caps are measured, and run.sh prints each file's time (#1297)
 
 - `bench/replay.py` runs pytest with `--continue-on-collection-errors`: without pytest-xdist (the winsma venv has none) one test file that cannot import at the base commit stopped the whole run, so the build listed every test as added and no regression test. A build whose pytest wrote no results at all now fails with the pytest output instead of reporting "0 added, 0 regression"; `BENCH_REPLAY_DEBUG=1` prints each pytest run.

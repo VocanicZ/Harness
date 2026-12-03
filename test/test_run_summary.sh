@@ -29,6 +29,20 @@ assert_ok "the summary names the failing test" grep -qxF "FAILED: test_b_fail.sh
 assert_ok "… and the timed-out one" grep -qxF "FAILED: test_c_hang.sh" <<<"$out"
 assert_no "… and no passing one" grep -qE "^FAILED: test_(a_pass|d_pass)" <<<"$out"
 
+# #1298: a file the cap ends names what held it: a git lock file in its scratch dir and a process still running there
+mkdir -p "$T/held-suite"; cp "$HERE/run.sh" "$HERE/helpers.sh" "$T/held-suite/"; cp -r "$HERE/guard" "$T/held-suite/guard"
+cat >"$T/held-suite/test_held.sh" <<'S'
+mkdir -p "$TMPDIR/r/.git"; : > "$TMPDIR/r/.git/index.lock"
+setsid bash -c 'sleep 30; true' leaked "$TMPDIR" </dev/null >/dev/null 2>&1 & echo $! > "$LEAKPID"
+sleep 60
+S
+out="$(LEAKPID="$T/leak.pid" HARNESS_TEST_TIMEOUT=3 bash "$T/held-suite/run.sh" 2>&1)"
+lp="$(cat "$T/leak.pid" 2>/dev/null)"; [[ $lp =~ ^[0-9]+$ ]] && (( lp > 1 )) && kill "$lp" 2>/dev/null
+assert_ok "a timed-out file names the git lock file it left" grep -qE '^HELD: lock file .*/test_held\.sh/.*/r/\.git/index\.lock$' <<<"$out"
+assert_ok "… and the process still running in its scratch dir" grep -qE '^HELD: process .*sleep 30; true' <<<"$out"
+out="$(bash "$T/suite/run.sh" test_a_pass.sh 2>&1)"
+assert_no "a passing file prints no HELD line" grep -q '^HELD:' <<<"$out"
+
 # without a cap (the default): a suite of passing tests is green and says so
 rm -f "$T/suite/test_b_fail.sh" "$T/suite/test_c_hang.sh"
 out="$(bash "$T/suite/run.sh" 2>&1)"; rc=$?

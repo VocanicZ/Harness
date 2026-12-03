@@ -108,6 +108,15 @@ if (( pf_all )) || (( $(wc -w <<<"$pf_clis") > 1 )); then
   prc=$?; (( prc == 0 )) || echo "matrix cells: prefetch ended rc=$prc; the files run their cells themselves"
   rm -rf "${TMPROOT:?}/matrix-prefetch"
 fi
+# #1298: a file ended by the cap is a hang to explain, not a cap to raise. Read-only: the git lock files and the processes
+# whose command line names the file's scratch dir are what an earlier file (or this one) left holding it.
+held_by() {
+  local d="$1" l p
+  while IFS= read -r l; do echo "HELD: lock file $l"; done < <(find "$d" -name '*.lock' -path '*.git*' 2>/dev/null | head -20)
+  p="$(ps -ef 2>/dev/null | grep -F -- "$d" | grep -v grep | head -20)"
+  [[ -z $p ]] || while IFS= read -r l; do echo "HELD: process $l"; done <<<"$p"
+  return 0
+}
 for t in "${TESTS[@]}"; do
   [[ -e "$t" ]] || { [[ $# -gt 0 ]] && { echo "== $t =="; echo "FAIL: $t: no such test file"; rc=1; ran=$((ran+1)); FAILED+=("$t"); }; continue; }
   echo "== $t =="
@@ -138,7 +147,7 @@ for t in "${TESTS[@]}"; do
   trc=$?
   # #1297: how long each file took, so a `# harness-test-timeout-windows:` marker is set from a measurement (grep '^TIME:').
   echo "TIME: $t $((SECONDS - t0))s rc=$trc"
-  if (( trc != 0 )); then rc=1; FAILED+=("$t"); (( trc == 124 )) && echo "TIMEOUT: $t ran past HARNESS_TEST_TIMEOUT=${tlim}s"; fi
+  if (( trc != 0 )); then rc=1; FAILED+=("$t"); (( trc == 124 )) && { echo "TIMEOUT: $t ran past HARNESS_TEST_TIMEOUT=${tlim}s"; held_by "$TMPROOT/$t"; }; fi
   rm -rf "${TMPROOT:?}/$t"
 done
 echo "== run.sh: $((ran-${#FAILED[@]}))/$ran test files passed =="
