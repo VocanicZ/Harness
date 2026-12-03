@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # harness-test-timeout-windows: 1800
-# (raised from 900, isolated 571s, windows-1279-B1 log; #1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at 900 under the full Windows suite)
+# (#1297: measured, isolated on winsma with the per-file TIME line of test/run.sh: slowest 861s over the #1279/#1297 runs, smoke/logs/rtdd-windows-20261203T*-1297-run*.log; the cap is about 2x that, the headroom the full suite needs, which timed this file out at a lower cap in suite-windows-20261202T100705Z.log)
 # test_hermetic_roll_6.sh — slice 6 of 6 of the generalised decoy of test_hermetic.sh (#608: split out of it, so each file finishes under the per-test
 # cap on Windows): a LIVE worker in a registered fleet must survive every test that updates, supervises or starts a fleet.# that updates, supervises, or starts a fleet — handed ONLY the fleet/poller/snapshot pins, which is all a
 # lane inherits of the real host. The decoy is the incident in miniature: a registered fleet whose worker

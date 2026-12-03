@@ -49,13 +49,13 @@ assert_no "…and does not lose it" grep -qF "probe-int-lost" <<<"$out"
 show_inner_fails(){ grep -F "FAIL:" <<<"$1" | sed 's/^/    inner: /'; }
 
 echo "== test_headless_attach.sh under ignored signals =="
-if true; then
-  out="$(timeout -k 5 $((90 * SLOW)) "${IGN[@]}" bash "$HERE/test_headless_attach.sh" 2>&1)"; rc=$?
-  assert_eq "$rc" 0 "it passes, rather than hanging until the timeout kills it (rc 124)"
-  assert_no "…with no FAIL line" grep -qF "FAIL:" <<<"$out"
-  (( rc == 0 )) || { echo "    inner run rc=$rc; its failing lines:"; show_inner_fails "$out"; echo "    its last lines:"; tail -n 8 <<<"$out" | sed 's/^/    inner: /'; }
-fi
-
+# #1297: this cell runs on winsma too (12/12 there; #1295 saw the attach exit without its "detached" line once under the full suite and asserted
+# the Windows branch instead; two later isolated runs of the real cell, rtdd-windows-20261203T*-1297-run1.log and -run2.log, were green; the one red is not reproduced, so a repeat
+# in the PRD review's full run shows its attach.out, which test_headless_attach.sh now prints when the line is missing).
+out="$(timeout -k 5 $((90 * SLOW)) "${IGN[@]}" bash "$HERE/test_headless_attach.sh" 2>&1)"; rc=$?
+assert_eq "$rc" 0 "it passes, rather than hanging until the timeout kills it (rc 124)"
+assert_no "…with no FAIL line" grep -qF "FAIL:" <<<"$out"
+(( rc == 0 )) || { echo "    inner run rc=$rc; its failing lines:"; show_inner_fails "$out"; echo "    its last lines:"; tail -n 8 <<<"$out" | sed 's/^/    inner: /'; }
 echo "== …and when the attach really cannot take SIGINT, it fails bounded =="
 # The bound is on the detach itself (test_headless_attach.sh prints "detach took Ns"), not on the length of that file (#1234).
 # A hang never prints it and ends at the outer timeout (rc 124), which the first assertion catches.

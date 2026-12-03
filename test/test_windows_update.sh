@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # harness-test-timeout-windows: 900
-# (#1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at the default 600 under the full Windows suite; it had reached the last section (harness doctor) and passed 68/68 in windows-main-suite-20261130T102142Z.log)
+# (#1297: measured, isolated on winsma with the per-file TIME line of test/run.sh: slowest 453s over the #1279/#1297 runs, smoke/logs/rtdd-windows-20261203T*-1297-run*.log; the cap is about 2x that, the headroom the full suite needs, which timed this file out at a lower cap in suite-windows-20261202T100705Z.log)
 # test_windows_update.sh — #491 (PRD #475, Solution 5): install, update and rollback on native Windows, forced on
 # Linux with HARNESS_PLATFORM=windows. Windows' own tools are fakes:
 #   schtasks  — records each call and keeps the task definition it is given (the tasks are registered, never started);

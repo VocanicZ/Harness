@@ -4,6 +4,13 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### The replay bench builds on Windows, the Windows caps are measured, and run.sh prints each file's time (#1297)
+
+- `bench/replay.py` runs pytest with `--continue-on-collection-errors`: without pytest-xdist (the winsma venv has none) one test file that cannot import at the base commit stopped the whole run, so the build listed every test as added and no regression test. A build whose pytest wrote no results at all now fails with the pytest output instead of reporting "0 added, 0 regression"; `BENCH_REPLAY_DEBUG=1` prints each pytest run.
+- `test/smoke/winsma/suite.sh` installs pytest into the venv, as it does setuptools.
+- `test/run.sh` prints `TIME: <file> <seconds>s rc=<n>` after each file, so a `# harness-test-timeout-windows:` marker is set from a measurement. The ten raised markers now hold about twice the slowest isolated winsma run (`smoke/logs/rtdd-windows-*-1297-run*.log`); `test_lane_git.sh` runs in 40 s there and carries none.
+- `test_signal_defaults.sh` runs its attach cell on Windows again (12/12 there); `test_headless_attach.sh` prints `attach.out` when the "detached" line is missing. The `test_bench_harness.py` taskkill fake runs under the interpreter, as the real `resolve_argv` does.
+
 ### A headless runner no longer dies when a reader holds `state.json` open, and two files stop running past the Windows cap (#1283)
 
 - On Windows the rename over `state.json` is refused while a reader (status, fleetview, web) has the file open. `write_json_atomic` retried for about a second and then raised, `Runner.save()` caught only `FileNotFoundError`, and the error ended the runner or its turn thread, leaving the lane `busy` for ever. `save()` now keeps the state in memory when the rename is refused and the runner rewrites it at its next poll, and the leftover temp file is removed.

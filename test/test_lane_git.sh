@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# harness-test-timeout-windows: 1200
-# (#1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at the default 600 under the full Windows suite)
+# (no Windows cap marker: 40s isolated on winsma, #1297. A timeout at the default 600 in the full suite is a hang to find, not a cap to raise.)
 # test_lane_git.sh — #642: every lane commit credits the Harness GitHub identity. scripts/lane-bin/git is the
 # `git` a lane gets first on PATH; `git commit` through it carries the Harness `Co-authored-by` trailer
 # (HARNESS_COAUTHOR, empty = off), every other subcommand is passed through untouched, an amend or a message

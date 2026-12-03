@@ -1,0 +1,346 @@
+[10:31:11] run: #1297 on winsma, mode suite: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_hermetic_roll_3.sh test_hermetic_roll_4.sh test_hermetic_roll_6.sh test_bench_replay.py test_lane_git.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools and pytest are the only things pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# pytest: the replay bench builds and the offline self-test runs a synthetic upstream's tests with the interpreter in BENCH_REPLAY_PYTHON, which is this venv's
+# (#1297: without it every pytest run wrote no results and test_bench_replay.py / test_bench_fixture.sh saw "0 added, 0 regression"). The Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check pytest >/dev/null 2>&1 || say "WARN pytest not installed: test_bench_replay.py and test_bench_fixture.sh cannot run the replay tests"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[10:31:20] lock: hx-lock taken by #1297 (hzhn-harness-i1297)
+[10:31:32] guard: before recorded
+[10:32:05] credentials: before scan recorded
+[10:32:05] exec: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_hermetic_roll_3.sh test_hermetic_roll_4.sh test_hermetic_roll_6.sh test_bench_replay.py test_lane_git.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools and pytest are the only things pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# pytest: the replay bench builds and the offline self-test runs a synthetic upstream's tests with the interpreter in BENCH_REPLAY_PYTHON, which is this venv's
+# (#1297: without it every pytest run wrote no results and test_bench_replay.py / test_bench_fixture.sh saw "0 added, 0 regression"). The Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check pytest >/dev/null 2>&1 || say "WARN pytest not installed: test_bench_replay.py and test_bench_fixture.sh cannot run the replay tests"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[10:32:07] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1297/home | USERPROFILE=C:\hx-1297\home | TMPDIR=C:/hx-1297/tmp
+[10:32:07] == clone issue/1297
+[10:32:52] src at 6b83f34
+[10:32:52] == venv
+[10:33:46] jq = /c/hx-1297/jqbin/jq: jq-1.8.1
+[10:33:48] python3 = /c/hx-1297/venv/Scripts/python3: Python 3.13.5
+[10:33:48] ######## test/run.sh (per-test cap 600s)
+[11:09:54] run.sh finished rc=0 after 2166s
+######## full run.sh output
+| == test_hermetic_roll_3.sh ==
+| -- slice 3 of 6: test_cli_seam.sh test_fleet_registry.sh test_release_readme.sh test_skill.sh test_supervise_headless.sh test_web_install.sh
+|   ok: test_cli_seam.sh: the registered fleet's live worker is not killed
+|   ok: test_cli_seam.sh: the fleet registry holds only its one original entry
+|   ok: test_cli_seam.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_cli_seam.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_fleet_registry.sh: the registered fleet's live worker is not killed
+|   ok: test_fleet_registry.sh: the fleet registry holds only its one original entry
+|   ok: test_fleet_registry.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_fleet_registry.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_release_readme.sh: the registered fleet's live worker is not killed
+|   ok: test_release_readme.sh: the fleet registry holds only its one original entry
+|   ok: test_release_readme.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_release_readme.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_skill.sh: the registered fleet's live worker is not killed
+|   ok: test_skill.sh: the fleet registry holds only its one original entry
+|   ok: test_skill.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_skill.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_supervise_headless.sh: the registered fleet's live worker is not killed
+|   ok: test_supervise_headless.sh: the fleet registry holds only its one original entry
+|   ok: test_supervise_headless.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_supervise_headless.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_web_install.sh: the registered fleet's live worker is not killed
+|   ok: test_web_install.sh: the fleet registry holds only its one original entry
+|   ok: test_web_install.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_web_install.sh: nothing in the live poller registry or snapshots dir
+| ── 24/24 passed
+| TIME: test_hermetic_roll_3.sh 622s rc=0
+| == test_hermetic_roll_4.sh ==
+| -- slice 4 of 6: test_cli_send_submit.sh test_headless_lane.sh test_roll_down_fleet.sh test_static_hermetic_lints.sh test_update.sh test_windows_installer.sh
+|   ok: test_cli_send_submit.sh: the registered fleet's live worker is not killed
+|   ok: test_cli_send_submit.sh: the fleet registry holds only its one original entry
+|   ok: test_cli_send_submit.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_cli_send_submit.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_headless_lane.sh: the registered fleet's live worker is not killed
+|   ok: test_headless_lane.sh: the fleet registry holds only its one original entry
+|   ok: test_headless_lane.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_headless_lane.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_roll_down_fleet.sh: the registered fleet's live worker is not killed
+|   ok: test_roll_down_fleet.sh: the fleet registry holds only its one original entry
+|   ok: test_roll_down_fleet.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_roll_down_fleet.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_static_hermetic_lints.sh: the registered fleet's live worker is not killed
+|   ok: test_static_hermetic_lints.sh: the fleet registry holds only its one original entry
+|   ok: test_static_hermetic_lints.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_static_hermetic_lints.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_update.sh: the registered fleet's live worker is not killed
+|   ok: test_update.sh: the fleet registry holds only its one original entry
+|   ok: test_update.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_update.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_windows_installer.sh: the registered fleet's live worker is not killed
+|   ok: test_windows_installer.sh: the fleet registry holds only its one original entry
+|   ok: test_windows_installer.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_windows_installer.sh: nothing in the live poller registry or snapshots dir
+| ── 24/24 passed
+| TIME: test_hermetic_roll_4.sh 567s rc=0
+| == test_hermetic_roll_6.sh ==
+| -- slice 6 of 6: test_engine_roll.sh test_migrate_release.sh test_rtdd.sh test_status.sh test_update_prerelease.sh test_windows_lifecycle.sh
+|   ok: test_engine_roll.sh: the registered fleet's live worker is not killed
+|   ok: test_engine_roll.sh: the fleet registry holds only its one original entry
+|   ok: test_engine_roll.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_engine_roll.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_migrate_release.sh: the registered fleet's live worker is not killed
+|   ok: test_migrate_release.sh: the fleet registry holds only its one original entry
+|   ok: test_migrate_release.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_migrate_release.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_rtdd.sh: the registered fleet's live worker is not killed
+|   ok: test_rtdd.sh: the fleet registry holds only its one original entry
+|   ok: test_rtdd.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_rtdd.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_status.sh: the registered fleet's live worker is not killed
+|   ok: test_status.sh: the fleet registry holds only its one original entry
+|   ok: test_status.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_status.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_update_prerelease.sh: the registered fleet's live worker is not killed
+|   ok: test_update_prerelease.sh: the fleet registry holds only its one original entry
+|   ok: test_update_prerelease.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_update_prerelease.sh: nothing in the live poller registry or snapshots dir
+|   ok: test_windows_lifecycle.sh: the registered fleet's live worker is not killed
+|   ok: test_windows_lifecycle.sh: the fleet registry holds only its one original entry
+|   ok: test_windows_lifecycle.sh: no worker / priority pid file was relaunched into the live fleet
+|   ok: test_windows_lifecycle.sh: nothing in the live poller registry or snapshots dir
+| ── 24/24 passed
+| TIME: test_hermetic_roll_6.sh 861s rc=0
+| == test_bench_replay.py ==
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+| ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+| ok   test_a_pytest_that_wrote_no_results_is_an_error_when_building_not_an_empty_grade
+| ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+| replay: 3 issues, 2 test files, 3 added, 2 regression, 1 dropped
+| ok   test_build_names_added_tests_per_issue_and_reports_the_drops
+| ok   test_classify_tells_behaviour_changes_from_docs_only
+| replay: 3 issues, 2 test files, 3 added, 2 regression, 1 dropped
+| ok   test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz
+| ok   test_hidden_takes_the_documented_form_hidden_list_out
+| ok   test_one_test_file_that_cannot_import_does_not_stop_the_others_without_xdist
+| ok   test_rmtree_removes_a_read_only_tree
+| ok   test_split_ids_is_the_whole_rule
+| replay: 3 issues, 2 test files, 3 added, 2 regression, 1 dropped
+| replay selftest: ok (3 added, 2 regression hidden tests, tiny)
+| ok   test_the_reference_passes_everything_and_the_base_fails_every_added_test
+| replay: 3 issues, 2 test files, 3 added, 2 regression, 1 dropped
+| ok   test_the_runner_speaks_the_list_and_run_protocol
+| ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+| TIME: test_bench_replay.py 70s rc=0
+| == test_lane_git.sh ==
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+| == the commit gets the trailer ==
+|   ok: wrapper exists and is executable
+|   ok: git commit -m: the message ends with the Harness trailer
+|   ok: …the subject is untouched
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -C <dir> commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -c k=v commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: -c, -C and a flag option before commit: trailer
+|   ok: git commit --allow-empty: trailer
+| == no duplicate ==
+|   ok: repeated --amend: the trailer once
+|   ok: a message that already ends with the trailer: once
+| == beside the Claude trailer ==
+|   ok: both trailers on the commit
+|   ok: amend over both trailers: Harness once
+|   ok: …Claude once
+| == opt-out and override ==
+|   ok: HARNESS_COAUTHOR= (empty): no trailer
+|   ok: …the message is exactly what was given
+|   ok: HARNESS_COAUTHOR=<trailer>: that trailer
+| == everything else passes through byte for byte ==
+|   ok: git status -s
+|   ok: git log --oneline
+|   ok: git diff
+|   ok: git rev-parse HEAD
+|   ok: git -C /c/hx-1297/tmp/tmp.Xum2vLcE09/test_lane_git.sh/tmp/tmp.hj0j4F6WxJ/r status --porcelain
+|   ok: git --version
+|   ok: git commit-tree: no trailer added
+|   ok: git commit --dry-run: no commit made
+| == a missing real git ==
+|   ok: no real git on PATH: 127
+| == two lane-bin copies on PATH do not loop (#1179) ==
+|   ok: two copies: git --version finishes
+|   ok: …and prints the version
+|  M a
+|   ok: two copies: git status finishes
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: two copies: git commit finishes
+|   ok: …and the commit carries the Harness trailer once
+|   ok: a symlink to the lane-bin dir ahead of the real git: no loop
+|   ok: …the symlink first, the dir second: no loop
+|   ok: only lane-bin dirs on PATH: git: command not found, 127
+|   ok: a lane-bin dir and its symlink only: 127
+| == the lane environment ==
+|   ok: with .gitmodules: lane-bin first on the lane PATH
+|   ok: with .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: without .gitmodules: lane-bin first on the lane PATH
+|   ok: without .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: an empty HARNESS_COAUTHOR reaches the lane as empty
+|   ok: .harness/config HARNESS_COAUTHOR= turns it off
+|   ok: unset: the default trailer
+| == a wrapper in front of lane-bin does not loop (#1177) ==
+|   ok: real_git is an executable git
+|   ok: real_git is not a scripts/lane-bin/git, lane-bin first on PATH
+|   ok: real_git: its dir is no scripts/lane-bin
+|   ok: wrapper -> real_git -> git --version finishes (not 124)
+|   ok: …and prints the version
+|   ok: (control) command -v git behind a wrapper loops: timeout 124
+| == gh in a repo without .gitmodules is unchanged ==
+|   ok: gh pr merge reaches the real gh, no guard run
+| ── 47/47 passed
+| TIME: test_lane_git.sh 40s rc=0
+| == run.sh: 5/5 test files passed ==
+######## end of run.sh output
+== run.sh: 5/5 test files passed ==
+SUITE-RESULT 0 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1297
+credentials: GH_TOKEN written nowhere new
+[11:12:03] cleanup: winsma clean (no hx-1297, lock released, no run task or process)
+[11:12:03] run: OK
