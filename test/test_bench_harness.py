@@ -702,7 +702,8 @@ def test_the_crash_test_ends_the_fleet_with_taskkill_on_native_windows_and_waits
     d = tempfile.mkdtemp()
     alive = {7000, 5555}
     fake = types.SimpleNamespace(is_windows=lambda: True, winpid_of=lambda pid: {4242: 7000}.get(pid),
-                                 win_process_alive=lambda w, k=None: w in alive, resolve_argv=list)
+                                 win_process_alive=lambda w, k=None: w in alive,
+                                 resolve_argv=lambda a: [sys.executable, *a])   # the real one runs a script under its shebang's interpreter: CreateProcess cannot start an extensionless one
     fake.pid_alive = lambda pid, k=None: (lambda w: w is not None and fake.win_process_alive(w))(fake.winpid_of(pid))
     log = os.path.join(d, "taskkill.log")
     tk = os.path.join(d, "taskkill")

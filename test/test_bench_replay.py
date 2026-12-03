@@ -331,6 +331,19 @@ def test_rmtree_removes_a_read_only_tree():
         replay.rmtree(os.path.join(work, "never-there"), ignore_errors=True)
 
 
+def test_a_pytest_that_wrote_no_results_is_an_error_when_building_not_an_empty_grade():   # #1297
+    with workdir() as work:
+        xml = os.path.join(work, "r.xml")
+        args = (sys.executable, work, "tiny", xml)
+        assert replay.run_pytest(*args, targets=["--no-such-option"]) == {}, "grading is lenient: a repo that breaks pytest is 'did not run'"
+        try:
+            replay.run_pytest(*args, targets=["--no-such-option"], strict=True)
+        except RuntimeError as exc:
+            assert "wrote no results" in str(exc), exc
+        else:
+            raise AssertionError("a build with no pytest results must not pass as '0 added, 0 regression'")
+
+
 def test_split_ids_is_the_whole_rule():
     a = {"t.a": "passed", "t.b": "failed", "t.c": "passed"}
     b = {"t.a": "passed", "t.b": "failed", "t.c": "passed", "t.new": "failed", "t.new2": "passed", "t.bad": "failed"}

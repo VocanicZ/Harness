@@ -24,7 +24,7 @@ say "== clone $BRANCH"
 git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
 say "src at $(git -C src rev-parse --short HEAD)"
 # python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
-# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+# with python.exe also named python3.exe, first on PATH (setuptools and pytest are the only things pip-installed; the rest of the suite needs only the standard library).
 say "== venv"
 python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
 VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
@@ -33,6 +33,9 @@ export PATH="$(cygpath -u "$VB"):$PATH"
 # itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
 # the suite installs: the Linux hosts have it system-wide.
 python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# pytest: the replay bench builds and the offline self-test runs a synthetic upstream's tests with the interpreter in BENCH_REPLAY_PYTHON, which is this venv's
+# (#1297: without it every pytest run wrote no results and test_bench_replay.py / test_bench_fixture.sh saw "0 added, 0 regression"). The Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check pytest >/dev/null 2>&1 || say "WARN pytest not installed: test_bench_replay.py and test_bench_fixture.sh cannot run the replay tests"
 # jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
 # has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
 JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
