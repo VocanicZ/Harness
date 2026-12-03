@@ -49,10 +49,7 @@ assert_no "…and does not lose it" grep -qF "probe-int-lost" <<<"$out"
 show_inner_fails(){ grep -F "FAIL:" <<<"$1" | sed 's/^/    inner: /'; }
 
 echo "== test_headless_attach.sh under ignored signals =="
-# An inherited ignore is a POSIX thing: Git Bash on Windows has no SIG_DFL to give back to a child (the SIGPIPE cell above; winsma ran this
-# cell red: the attach exited rc 0 without printing its "detached" line), and a native process there has none to inherit. The attach's
-# own Windows cells (Ctrl-C and TERM detach) are test_headless_attach.sh's plain run, and the bounded-failure cell below runs there too.
-if ! posix_branch_off_windows "attach under inherited ignored INT/HUP/QUIT (MSYS cannot reset an inherited ignore)"; then
+if true; then
   out="$(timeout -k 5 $((90 * SLOW)) "${IGN[@]}" bash "$HERE/test_headless_attach.sh" 2>&1)"; rc=$?
   assert_eq "$rc" 0 "it passes, rather than hanging until the timeout kills it (rc 124)"
   assert_no "…with no FAIL line" grep -qF "FAIL:" <<<"$out"

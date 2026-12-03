@@ -168,6 +168,7 @@ echo "  detach took $((SECONDS - DETACH_T0))s"
 wait "$APID"; rc=$?
 assert_eq "$rc" 0 "…cleanly"
 assert_ok "it says it detached" grep -qF "detached; headless lane $S keeps running" "$OUT"
+grep -qF "detached; headless lane $S keeps running" "$OUT" || { echo "    attach.out (rc=$rc):"; sed "s/^/    | /" "$OUT" | tail -n 12; }
 assert_ok "the lane's runner is still alive" alive "$RUNNER"
 assert_eq "$(sess_pane_pid "$S")" "$RUNNER" "…the same runner, still the lane's"
 assert_ok "the lane is still live" sess_live "$S"
