@@ -111,10 +111,13 @@ fi
 # #1298: a file ended by the cap is a hang to explain, not a cap to raise. Read-only: the git lock files and the processes
 # whose command line names the file's scratch dir are what an earlier file (or this one) left holding it.
 held_by() {
-  local d="$1" l p
+  local d="$1" l c
   while IFS= read -r l; do echo "HELD: lock file $l"; done < <(find "$d" -name '*.lock' -path '*.git*' 2>/dev/null | head -20)
-  p="$(ps -ef 2>/dev/null | grep -F -- "$d" | grep -v grep | head -20)"
-  [[ -z $p ]] || while IFS= read -r l; do echo "HELD: process $l"; done <<<"$p"
+  # /proc/<pid>/cmdline, not `ps -ef`: under Git Bash ps shows only the program name, not the arguments that name the dir.
+  for c in /proc/[0-9]*/cmdline; do
+    l="$(tr '\0' ' ' < "$c" 2>/dev/null)"
+    [[ $l == *"$d"* ]] && { c="${c#/proc/}"; echo "HELD: process ${c%%/*} ${l:0:300}"; }
+  done
   return 0
 }
 for t in "${TESTS[@]}"; do

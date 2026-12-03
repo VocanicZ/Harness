@@ -39,7 +39,7 @@ S
 out="$(LEAKPID="$T/leak.pid" HARNESS_TEST_TIMEOUT=3 bash "$T/held-suite/run.sh" 2>&1)"
 lp="$(cat "$T/leak.pid" 2>/dev/null)"; [[ $lp =~ ^[0-9]+$ ]] && (( lp > 1 )) && kill "$lp" 2>/dev/null
 assert_ok "a timed-out file names the git lock file it left" grep -qE '^HELD: lock file .*/test_held\.sh/.*/r/\.git/index\.lock$' <<<"$out"
-assert_ok "… and the process still running in its scratch dir" grep -qE '^HELD: process .*sleep 30; true' <<<"$out"
+assert_ok "… and the process still running in its scratch dir" grep -qE '^HELD: process [0-9]+ .*sleep 30; true' <<<"$out"
 out="$(bash "$T/suite/run.sh" test_a_pass.sh 2>&1)"
 assert_no "a passing file prints no HELD line" grep -q '^HELD:' <<<"$out"
 
