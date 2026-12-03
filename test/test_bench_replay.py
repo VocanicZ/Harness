@@ -344,6 +344,18 @@ def test_a_pytest_that_wrote_no_results_is_an_error_when_building_not_an_empty_g
             raise AssertionError("a build with no pytest results must not pass as '0 added, 0 regression'")
 
 
+def test_one_test_file_that_cannot_import_does_not_stop_the_others_without_xdist():   # #1297 (winsma has no xdist)
+    with workdir() as work:
+        tree = os.path.join(work, "tree")
+        put(tree, "tiny/__init__.py", "")
+        put(tree, "tiny/tests/__init__.py", "")
+        put(tree, "tiny/tests/test_ok.py", "def test_fine():\n    assert True\n")
+        put(tree, "tiny/tests/test_bad.py", "from tiny.missing import x\n\n\ndef test_x():\n    assert x\n")
+        got = replay.run_pytest(sys.executable, tree, "tiny", os.path.join(work, "r.xml"), workers=1, strict=True)
+        assert got.get("tiny.tests.test_ok.test_fine") == "passed", got
+        assert got.get("tiny.tests.test_bad") == "error" or "error" in got.values(), got
+
+
 def test_split_ids_is_the_whole_rule():
     a = {"t.a": "passed", "t.b": "failed", "t.c": "passed"}
     b = {"t.a": "passed", "t.b": "failed", "t.c": "passed", "t.new": "failed", "t.new2": "passed", "t.bad": "failed"}

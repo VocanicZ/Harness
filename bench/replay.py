@@ -169,7 +169,8 @@ def ensure_python(cache):
 def run_pytest(py, tree, package, out_xml, targets=None, workers=4, timeout=3000, strict=False):
     """Run the project's tests in `tree`; {id: status} with id = junit classname + "." + name."""
     argv = [py, "-m", "pytest"] + (targets or [package]) + ["-q", "-p", "no:cacheprovider", "-o", "addopts=",
-                                                             "--junitxml", out_xml, "--no-header", "-W", "ignore"]
+                                                             "--junitxml", out_xml, "--no-header", "-W", "ignore",
+                                                             "--continue-on-collection-errors"]   # a test file that cannot import (the base lacks the module it tests) must not stop the others: without xdist pytest aborts the whole run on one (#1297)
     if workers > 1 and subprocess.run([py, "-c", "import xdist"], capture_output=True).returncode == 0:
         argv += ["-n", str(workers)]
     if subprocess.run([py, "-c", "import pytest_timeout"], capture_output=True).returncode == 0:
