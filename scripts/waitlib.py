@@ -690,6 +690,52 @@ def cmd_fire(a):
         if not ev["done"]:
             return 1
         reason = ev["reason"]
+    claim = None
+    if WINDOWS or os.environ.get("HARNESS_WAIT_FIRE_CLAIM"):
+        # #1295: an NTFS rename is not the one-winner step a POSIX one is (two of eight concurrent fires both got the message on
+        # winsma): the winner is whoever creates the claim file, which is exclusive on every filesystem. A caller that claims after
+        # the winner let go still finds no spec.
+        claim = _fire_claim(path)
+        if claim is None or not os.path.exists(path):
+            _fire_release(claim)
+            return 2
+    try:
+        return _fire_take(path, spec, reason)
+    finally:
+        _fire_release(claim)
+
+
+def _fire_claim(path):
+    claim = f"{path}.claim"
+    for _ in range(2):
+        try:
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return claim
+        except FileExistsError:
+            try:
+                if now() - os.path.getmtime(claim) <= 60:   # a winner is at work; one that died long ago does not hold it forever
+                    return None
+                os.unlink(claim)
+            except OSError:
+                return None
+        except OSError:
+            return None
+    return None
+
+
+def _fire_release(claim):
+    for _ in range(20):
+        if not claim:
+            return
+        try:
+            os.unlink(claim); return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _fire_take(path, spec, reason):
     taken = f"{path}.fired.{os.getpid()}"
     for _ in range(100):
         try:

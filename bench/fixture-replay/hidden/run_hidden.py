@@ -8,4 +8,4 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 import replay  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(replay.runner_main(sys.argv[1:], root=os.path.dirname(HERE)))
+    sys.exit(replay.cli(replay.runner_main, sys.argv[1:], root=os.path.dirname(HERE)))   # a failure is one `replay: ...` line, no traceback

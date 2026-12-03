@@ -1611,7 +1611,7 @@ def test_report_into_a_reader_that_stops_early_is_quiet():   # #671: `harness st
             assert first and err == "" and rc in (0, 141), (extra, rc, err)
 
 
-RUN_DIR = os.path.join(HERE, "..", "bench", "results", "run-20261106", "harness.logs")
+RUN_DIR = os.path.join(HERE, "..", "bench", "archive", "results", "run-20261106", "harness.logs")
 
 def _run_20261106_events():
     """The run's committed events with each claude session_end's usage re-folded from its committed

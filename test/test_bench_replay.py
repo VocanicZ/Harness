@@ -9,7 +9,7 @@ Covered: classify (behaviour change vs docs only), build (seed and reference tre
 issue, drops reported with a reason), the reference passing 100% and the base failing every added test (the fixture
 self-test), bench/grade.py --fixture replay scoring a repo (no build, no fuzz), an unrelated `.github` tree left out of the
 seed, and the runner protocol of hidden/run_hidden.py. Needs pytest in the python that runs this."""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile
+import contextlib, importlib.util, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
@@ -26,6 +26,21 @@ def load(name, path):
 
 replay = load("t_replay", os.path.join(BENCH, "replay.py"))
 fixtures = load("t_fixtures", os.path.join(BENCH, "fixtures.py"))
+
+
+@contextlib.contextmanager
+def workdir():
+    """A scratch directory removed the way the builder removes its own (Windows: retried while a file is still held)."""
+    work = tempfile.mkdtemp(prefix="t-replay-")
+    try:
+        yield work
+    finally:
+        replay.rmtree(work, ignore_errors=True)
+
+
+def jload(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
 
 CORE_BASE = '"""core."""\n\n\ndef clamp(x, lo, hi):\n    return max(lo, min(x, hi)) if lo < hi else lo\n\n\ndef double(x):\n    return 2 * x\n'
 CORE_FIXED = CORE_BASE.replace("if lo < hi else lo", "if lo <= hi else hi")
@@ -97,7 +112,7 @@ def make_fixture(work, repo, base, shas, end):
 
 
 def test_classify_tells_behaviour_changes_from_docs_only():
-    with tempfile.TemporaryDirectory() as work:
+    with workdir() as work:
         repo, base, shas, end = make_upstream(work)
         got = replay.classify(repo, base, end, "tiny")
         assert [c["sha"] for c in got] == shas
@@ -106,7 +121,7 @@ def test_classify_tells_behaviour_changes_from_docs_only():
 
 
 def test_build_names_added_tests_per_issue_and_reports_the_drops():
-    with tempfile.TemporaryDirectory() as work:
+    with workdir() as work:
         repo, base, shas, end = make_upstream(work)
         root = make_fixture(work, repo, base, shas, end)
         cache = os.path.join(work, "cache")
@@ -121,7 +136,8 @@ def test_build_names_added_tests_per_issue_and_reports_the_drops():
         assert not os.path.exists(os.path.join(root, "seed", ".github")), "workflow files are not committed to a bench repo"
         assert os.path.isfile(os.path.join(root, "seed", "tiny", "core.py")) and os.path.isfile(os.path.join(root, "reference", "tiny", "shapes.py"))
         assert not os.path.exists(os.path.join(root, "seed", "tiny", "shapes.py")), "the seed is the base, not the end"
-        brief = open(os.path.join(root, "brief.md"), encoding="utf-8").read()
+        with open(os.path.join(root, "brief.md"), encoding="utf-8") as fh:
+            brief = fh.read()
         assert "3 changes at" in brief and "## Change 01: Add area" in brief and "## Change 03: Touch docs" in brief
         assert brief.endswith("That is the queue.\n")
         for needle in ("test_area", "hidden"):
@@ -129,7 +145,7 @@ def test_build_names_added_tests_per_issue_and_reports_the_drops():
 
 
 def test_the_reference_passes_everything_and_the_base_fails_every_added_test():
-    with tempfile.TemporaryDirectory() as work:
+    with workdir() as work:
         repo, base, shas, end = make_upstream(work)
         root = make_fixture(work, repo, base, shas, end)
         cache = os.path.join(work, "cache")
@@ -151,7 +167,7 @@ def test_the_reference_passes_everything_and_the_base_fails_every_added_test():
 
 
 def test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz():
-    with tempfile.TemporaryDirectory() as work:
+    with workdir() as work:
         repo, base, shas, end = make_upstream(work)
         root = make_fixture(work, repo, base, shas, end)
         cache = os.path.join(work, "cache")
@@ -159,7 +175,7 @@ def test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz():
         os.environ["BENCH_REPLAY_PYTHON"] = sys.executable
         replay.build(cache, root=root)
         grade = load("t_grade", os.path.join(BENCH, "grade.py"))
-        fx = fixtures.Fixture("replay", root, json.load(open(os.path.join(root, "fixture.json"))))
+        fx = fixtures.Fixture("replay", root, jload(os.path.join(root, "fixture.json")))
         assert fx.replay and fx.modules["01"] == "pr1"
         frag = grade.grade(os.path.join(root, "reference"), fx)
         assert (frag["passed"], frag["failed"], frag["total"]) == (5, 0, 5), frag["details"].get("error")
@@ -171,7 +187,7 @@ def test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz():
 
 
 def test_the_runner_speaks_the_list_and_run_protocol():
-    with tempfile.TemporaryDirectory() as work:
+    with workdir() as work:
         repo, base, shas, end = make_upstream(work)
         root = make_fixture(work, repo, base, shas, end)
         cache = os.path.join(work, "cache")
@@ -180,15 +196,139 @@ def test_the_runner_speaks_the_list_and_run_protocol():
         replay.build(cache, root=root)
         runner = os.path.join(root, "hidden", "run_hidden.py")
         out = os.path.join(work, "ids.json")
-        subprocess.run([sys.executable, runner, "--list", out], check=True)
-        ids = json.load(open(out))
+        subprocess.run([sys.executable, runner, "--list", out], check=True, stdin=subprocess.DEVNULL)
+        ids = jload(out)
         assert len(ids) == 5 and ids[0].startswith("M01:")
         env = dict(os.environ, BENCH_REPLAY_REPO=os.path.join(root, "reference"))
         out = os.path.join(work, "res.json")
-        subprocess.run([sys.executable, runner, "--run", out], check=True, env=env)
-        res = json.load(open(out))
+        subprocess.run([sys.executable, runner, "--run", out], check=True, env=env, stdin=subprocess.DEVNULL)
+        res = jload(out)
         assert [r["id"] for r in res] == ids and all(r["status"] == "passed" for r in res)
         assert subprocess.run([sys.executable, runner, "--bogus", out], capture_output=True).returncode == 2
+        assert subprocess.run([sys.executable, runner, "--list", ""], capture_output=True).returncode == 2
+
+
+def cli(*argv, stdout=subprocess.PIPE, env=None, script=None, cwd=None):
+    """bench/replay.py (or `script`) run as a user would: (rc, stdout, stderr)."""
+    p = subprocess.run([sys.executable, script or os.path.join(BENCH, "replay.py"), *argv], stdin=subprocess.DEVNULL,
+                       stdout=stdout, stderr=subprocess.PIPE, text=True, env=env, cwd=cwd)
+    return p.returncode, p.stdout, p.stderr
+
+
+def test_hidden_takes_the_documented_form_hidden_list_out():
+    with workdir() as work:
+        out = os.path.join(work, "ids.json")
+        rc, _, err = cli("hidden", "--list", out)
+        assert rc == 0 and err == "", (rc, err)
+        ids = jload(out)
+        assert ids == replay.list_ids() and ids, "the same ids run_hidden.py --list writes"
+        out2 = os.path.join(work, "ids2.json")
+        assert cli("hidden", "--list=" + out2)[0] == 0 and jload(out2) == ids
+        env = {k: v for k, v in os.environ.items() if k != "BENCH_REPLAY_REPO"}
+        rc, _, err = cli("hidden", "--run", os.path.join(work, "res.json"), env=env)
+        assert rc == 1 and err.startswith("replay: ") and "BENCH_REPLAY_REPO" in err and err.count("\n") == 1, (rc, err)
+        for bad in (("hidden",), ("hidden", "--list", out, "--run", out), ("hidden", "--list")):
+            rc, _, err = cli(*bad)
+            assert rc == 2 and "Traceback" not in err, (bad, rc, err)
+
+
+def test_a_failure_is_one_replay_line_and_a_status_never_a_traceback():
+    full = "/dev/full"
+    with workdir() as work:
+        repo, base, shas, end = make_upstream(work)
+        missing = os.path.join(work, "missing.json")
+        out = os.path.join(work, "x.json")
+        runner = os.path.join(BENCH, "fixture-replay", "hidden", "run_hidden.py")
+        bad_json = os.path.join(work, "bad.json")
+        with open(bad_json, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        # (argv, script, rc, stdout to /dev/full)
+        table = [
+            (["select", os.path.join(work, "nowhere"), "abc"], None, 1, False),
+            (["select", repo, "no-such-ref"], None, 1, False),
+            (["issues", repo, missing], None, 1, False),
+            (["issues", repo, bad_json], None, 1, False),
+            (["hidden", "--list", os.path.join(work, "no-dir", "ids.json")], None, 1, False),
+            (["hidden", "--run", out], None, 1, False),
+            (["select", repo, base, "--end", end, "--package", "tiny"], None, 1, True),
+            (["--list", os.path.join(work, "no-dir", "ids.json")], runner, 1, False),
+            (["--list", full], runner, 1, False),
+            (["selftest", "--cache="], None, 2, False),
+            (["selftest", "--cache", ""], None, 2, False),
+            (["build", "--cache="], None, 2, False),
+            (["select", repo, base, "--end="], None, 2, False),
+            (["select", repo, base, "--package="], None, 2, False),
+            (["select", "--", repo, "--upload-pack=x"], None, 2, False),
+            (["select", "--", "-C", base], None, 2, False),
+            (["issues", repo, "--", "-x"], None, 2, False),
+            (["hidden", "--list="], None, 2, False),
+            (["hidden", "--run", ""], None, 2, False),
+            (["nonsense"], None, 2, False),
+        ]
+        for argv, script, rc_want, to_full in table:
+            if (to_full or full in argv) and not os.path.exists(full):
+                continue
+            env = {k: v for k, v in os.environ.items() if k != "BENCH_REPLAY_REPO"}
+            if to_full:
+                with open(full, "w") as sink:
+                    rc, _, err = cli(*argv, stdout=sink, env=env)
+            else:
+                rc, _, err = cli(*argv, env=env, script=script)
+            assert rc == rc_want, (argv, rc, err)
+            assert "Traceback" not in err and "Exception ignored" not in err, (argv, err)
+            if rc_want == 1:
+                assert err.startswith("replay: ") and err.count("\n") == 1, (argv, err)
+        assert not os.path.exists(os.path.join(work, "no-dir"))
+
+
+def test_a_closed_pipe_is_quiet_and_a_good_select_still_prints():
+    with workdir() as work:
+        repo, base, shas, end = make_upstream(work)
+        rc, out, err = cli("select", repo, base, "--end", end, "--package", "tiny")
+        assert rc == 0 and err == "" and len(out.splitlines()) == 3 and "Add area" in out, (rc, out, err)
+        p = subprocess.Popen([sys.executable, os.path.join(BENCH, "replay.py"), "select", repo, base, "--end", end, "--package", "tiny"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        p.stdout.close()
+        err = p.stderr.read().decode()
+        p.stderr.close()
+        p.wait()
+        assert "Traceback" not in err and "Exception ignored" not in err, err
+
+
+def test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev():
+    with workdir() as work:
+        repo, base, shas, end = make_upstream(work)
+        dest = os.path.join(work, "tree")
+        saved = os.environ["PATH"]
+        os.environ["PATH"] = os.path.join(work, "no-bin")   # git is found by the absolute path below, tar by nothing
+        try:
+            git = shutil.which("git", path=saved)
+            orig = replay.subprocess.Popen
+            replay.subprocess.Popen = lambda argv, **kw: orig([git] + argv[1:], **kw)
+            replay.archive(repo, end, dest)
+        finally:
+            replay.subprocess.Popen = orig
+            os.environ["PATH"] = saved
+        assert os.path.isfile(os.path.join(dest, "tiny", "shapes.py")) and not os.path.exists(os.path.join(dest, ".github"))
+        try:
+            replay.archive(repo, "no-such-rev", os.path.join(work, "t2"))
+        except RuntimeError as exc:
+            assert "git archive no-such-rev" in str(exc) and "\n" not in str(exc), str(exc)
+        else:
+            raise AssertionError("a bad rev must raise")
+
+
+def test_rmtree_removes_a_read_only_tree():
+    with workdir() as work:
+        d = os.path.join(work, "ro", "sub")
+        os.makedirs(d)
+        f = os.path.join(d, "f.txt")
+        with open(f, "w") as fh:
+            fh.write("x")
+        os.chmod(f, 0o444)
+        replay.rmtree(os.path.join(work, "ro"))
+        assert not os.path.exists(os.path.join(work, "ro"))
+        replay.rmtree(os.path.join(work, "never-there"), ignore_errors=True)
 
 
 def test_split_ids_is_the_whole_rule():

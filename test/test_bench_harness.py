@@ -694,6 +694,49 @@ def test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_wind
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_the_crash_test_ends_the_fleet_with_taskkill_on_native_windows_and_waits_for_it():   # #1295
+    """Native Windows has no signal.SIGKILL: the crash test raised AttributeError in the front-door watch thread, so the fleet
+    was never killed (the fake worker held the clone) and the thread that ends the front turn was gone. On Windows the pid
+    (an MSYS pid through winpid, or a native one) is ended with `taskkill /T /F /PID <winpid>` and waited for."""
+    import shutil, tempfile
+    d = tempfile.mkdtemp()
+    alive = {7000, 5555}
+    fake = types.SimpleNamespace(is_windows=lambda: True, winpid_of=lambda pid: {4242: 7000}.get(pid),
+                                 win_process_alive=lambda w, k=None: w in alive, resolve_argv=list)
+    fake.pid_alive = lambda pid, k=None: (lambda w: w is not None and fake.win_process_alive(w))(fake.winpid_of(pid))
+    log = os.path.join(d, "taskkill.log")
+    tk = os.path.join(d, "taskkill")
+    ctx = types.SimpleNamespace(repo="o/bench-x-harness", clone=os.path.join(d, "clone"), log=lambda m: None)
+    f = harness_arm.Fleet(ctx, 1, "/e/bin/harness")
+    os.makedirs(os.path.join(f.state, "run"))
+    for name, pid in (("a", 4242), ("b", 5555)):   # MSYS pid, native pid
+        with open(os.path.join(f.state, "run", name + ".pid"), "w") as fh:
+            fh.write(str(pid))
+    sent = []
+    def fake_kill(pid, sig):
+        sent.append((pid, sig))
+        alive.discard(pid)
+    with open(tk, "w") as fh:   # the fake taskkill: records its argv and the pid it was told to end
+        fh.write("#!/usr/bin/env python3\nimport sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                 "open(%r, 'a').write(sys.argv[-1] + '\\n')\n" % (log, log + ".dead"))
+    os.chmod(tk, 0o755)
+    saved = armlib._portable, os.kill, os.environ.get("HARNESS_TASKKILL")
+    armlib._portable, os.kill, os.environ["HARNESS_TASKKILL"] = (lambda: fake), fake_kill, tk
+    fake.win_process_alive = lambda w, k=None: w in alive and str(w) not in (open(log + ".dead").read().split() if os.path.exists(log + ".dead") else [])
+    try:
+        killed = f.crash()
+    finally:
+        armlib._portable, os.kill = saved[0], saved[1]
+        if saved[2] is None: os.environ.pop("HARNESS_TASKKILL", None)
+        else: os.environ["HARNESS_TASKKILL"] = saved[2]
+    try:
+        calls = open(log).read().split("\n")
+        assert killed == 2 and not sent, (killed, sent)
+        assert "/T /F /PID 7000" in calls and "/T /F /PID 5555" in calls, calls
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling():   # #1281
     import ntpath, shlex
     class WinOs:   # the module's `os` with ntpath behind os.path and ";" as the separator, as on native Windows

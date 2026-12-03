@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# harness-test-timeout-windows: 1200
+# (#1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at the default 600 under the full Windows suite; isolated 385s, windows-1279-B1 log)
 # test_hermetic_state.sh — the first two seams of test_hermetic.sh (#608: split out of it, so each file finishes under the per-test cap on
 # Windows): a test run with an inherited STATE_DIR / HARNESS_POLLER_DIR must leave a decoy "live project" and a decoy host root untouched.
 set -uo pipefail

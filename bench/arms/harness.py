@@ -62,7 +62,7 @@ CONFIG AND RESTARTS DISCLOSED (#584). The arm records what the front door's init
 made by hand: every `harness start` its Bash calls ran after the first (the engine logs no start/stop events,
 so the front door's own transcript in the stream is the record). `bench/figures.py` renders both under the table.
 """
-import glob, hashlib, importlib.util, json, os, re, shlex, shutil, signal, subprocess, threading
+import glob, hashlib, importlib.util, json, os, re, shlex, shutil, signal, subprocess, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -111,6 +111,34 @@ def _pid_alive(pid):
     if portable.pid_alive(pid):
         return True
     return portable.is_windows() and pid > 0 and portable.win_process_alive(pid)
+
+
+def _kill_pid(pid, wait=10.0):
+    """Kill the process a pidfile names, hard, and wait for it to be gone (so nothing is left holding the clone). POSIX:
+    SIGKILL. Native Windows (#1295) has no SIGKILL (the attribute is missing: it raised AttributeError and the crash test
+    never fired): the pid is an MSYS pid (the real engine) or a native one (a Python fake's Popen.pid); `taskkill /T /F` on
+    its Windows pid ends the whole tree, as the engine's own proc_kill_tree does, with TerminateProcess as the fallback.
+    Raises OSError for a pid nothing can be signalled for."""
+    portable = armlib._portable()
+    if not portable.is_windows():
+        os.kill(pid, signal.SIGKILL)
+        return
+    w = portable.winpid_of(pid)
+    if w is None and portable.win_process_alive(pid):
+        w = pid
+    if w is None:
+        raise OSError(f"no Windows process behind pid {pid}")
+    try:
+        r = subprocess.run(armlib.resolve([os.environ.get("HARNESS_TASKKILL") or "taskkill", "/T", "/F", "/PID", str(w)]),
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        failed = r.returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        failed = True
+    if failed and portable.win_process_alive(w):
+        os.kill(w, signal.SIGTERM)   # TerminateProcess on Windows
+    end = time.time() + wait
+    while portable.win_process_alive(w) and time.time() < end:
+        time.sleep(0.1)
 
 
 class Fleet:
@@ -179,7 +207,7 @@ class Fleet:
         for pid in self.live_pids():
             if isinstance(pid, int) and pid > 1:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    _kill_pid(pid)
                     killed += 1
                 except OSError:
                     pass
@@ -320,7 +348,10 @@ def watch_front(ctx, p, poll, out, fleet=None):
                 fleet.cmd("start", "--recover")
                 down = 0
         elif fleet is not None and fleet.live_pids() and ctx.crash_due():
-            fleet.crash()
+            try:
+                fleet.crash()
+            except Exception as e:   # a failed crash must not end the watch thread: it is also what ends the turn
+                ctx.log(f"front-door watch: crash test failed: {e!r}")
         try:
             total, open_prds, _, _ = board(ctx.repo)
         except Exception as e:   # a gh blip is not a reason to end anything

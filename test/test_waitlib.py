@@ -109,6 +109,23 @@ with ThreadPoolExecutor(8) as ex:
 check(sum(1 for r in res if r[0] == 0) == 1 and sum(1 for r in res if r[0] == 2) == 7, "one of eight concurrent fires wins, the others find no spec")
 if sum(1 for r in res if r[0] == 0) != 1:
     print(f"  (rc/stderr of the eight: {[(r[0], r[2][-120:]) for r in res]})")
+# #1295: the claim-file path winsma takes (an NTFS rename is not one-winner), exercised here by forcing it
+rc, _, _ = wl("set", "--deadline-s", "60", "--path", os.path.join(tmp, "go"))
+_env0 = dict(env)
+env["HARNESS_WAIT_FIRE_CLAIM"] = "1"
+try:
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(lambda _: wl("fire"), range(8)))
+    check(sum(1 for r in res if r[0] == 0) == 1 and sum(1 for r in res if r[0] == 2) == 7, "claim-file fire: one of eight concurrent fires wins, the others find no spec")
+    check(not os.path.exists(SPEC + ".claim") and not os.path.exists(SPEC), "…and the claim and the spec are both gone")
+    with open(SPEC + ".claim", "w"):
+        pass
+    wl("set", "--deadline-s", "60", "--path", os.path.join(tmp, "go"))
+    check(wl("fire")[0] == 2 and os.path.exists(SPEC), "a claim another fire holds: this one finds no spec to take, and leaves theirs and the spec")
+    os.unlink(SPEC + ".claim")
+    check(wl("fire")[0] == 0 and not os.path.exists(SPEC), "…released: fire takes the spec")
+finally:
+    env.clear(); env.update(_env0)
 
 print("== set: pid, path, regex ==")
 sleeper = Sleeper()
@@ -465,7 +482,8 @@ wl("set", "--path", target, "--deadline-s", "64800", "--resume", "inject", "--pr
 s1 = spec(); s1["pidns"] = "pid:[4026539999]"; s1["pidns_init_start"] = 777
 with open(SPEC, "w") as f:
     json.dump(s1, f)
-rc, out, _ = wl("check")   # judged on this host's real /proc: no process is in pid:[4026539999]
+fake_proc(FP, [(4100, 4026530001, 1, 777)])   # a /proc of its own (Windows has no real one): no process is in pid:[4026539999]
+rc, out, _ = wl_proc("check")
 j = json.loads(out)
 check(rc == 0 and j["done"] is True and j.get("gone") is True and "producer gone" in j["reason"],
       "a spec written in another pid namespace, with no process left in it and no file: gone at once (not skipped as foreign_pidns)")
