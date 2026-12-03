@@ -29,19 +29,23 @@ assert_ok "the summary names the failing test" grep -qxF "FAILED: test_b_fail.sh
 assert_ok "… and the timed-out one" grep -qxF "FAILED: test_c_hang.sh" <<<"$out"
 assert_no "… and no passing one" grep -qE "^FAILED: test_(a_pass|d_pass)" <<<"$out"
 
-# #1298: a file the cap ends names what held it: a git lock file in its scratch dir and a process still running there
+# #1298: a file the cap ends names what held it. The git lock file it left comes out of a real timed-out run; held_by itself (taken
+# out of run.sh) lists a process still running in a scratch dir by its command line (/proc, as `ps -ef` on Git Bash shows no arguments).
 mkdir -p "$T/held-suite"; cp "$HERE/run.sh" "$HERE/helpers.sh" "$T/held-suite/"; cp -r "$HERE/guard" "$T/held-suite/guard"
 cat >"$T/held-suite/test_held.sh" <<'S'
 mkdir -p "$TMPDIR/r/.git"; : > "$TMPDIR/r/.git/index.lock"
-setsid bash -c 'sleep 30; true' leaked "$TMPDIR" </dev/null >/dev/null 2>&1 & echo $! > "$LEAKPID"
 sleep 60
 S
-out="$(LEAKPID="$T/leak.pid" HARNESS_TEST_TIMEOUT=3 bash "$T/held-suite/run.sh" 2>&1)"
-lp="$(cat "$T/leak.pid" 2>/dev/null)"; [[ $lp =~ ^[0-9]+$ ]] && (( lp > 1 )) && kill "$lp" 2>/dev/null
+out="$(HARNESS_TEST_TIMEOUT=3 bash "$T/held-suite/run.sh" 2>&1)"
 assert_ok "a timed-out file names the git lock file it left" grep -qE '^HELD: lock file .*/test_held\.sh/.*/r/\.git/index\.lock$' <<<"$out"
-assert_ok "… and the process still running in its scratch dir" grep -qE '^HELD: process [0-9]+ .*sleep 30; true' <<<"$out"
 out="$(bash "$T/suite/run.sh" test_a_pass.sh 2>&1)"
 assert_no "a passing file prints no HELD line" grep -q '^HELD:' <<<"$out"
+eval "$(sed -n '/^held_by() {/,/^}/p' "$HERE/run.sh")"
+mkdir -p "$T/held-dir"; bash -c 'sleep 30; true' leaked "$T/held-dir" </dev/null >/dev/null 2>&1 & lp=$!
+sleep 1
+out="$(held_by "$T/held-dir")"; kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null
+assert_ok "held_by names a process whose command line holds the dir" grep -qE '^HELD: process [0-9]+ .*sleep 30; true' <<<"$out"
+assert_eq "$(held_by "$T/held-dir")" "" "…and nothing once it is gone"
 
 # without a cap (the default): a suite of passing tests is green and says so
 rm -f "$T/suite/test_b_fail.sh" "$T/suite/test_c_hang.sh"
