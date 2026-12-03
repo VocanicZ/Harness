@@ -166,18 +166,23 @@ def ensure_python(cache):
     return py
 
 
-def run_pytest(py, tree, package, out_xml, targets=None, workers=4, timeout=3000):
+def run_pytest(py, tree, package, out_xml, targets=None, workers=4, timeout=3000, strict=False):
     """Run the project's tests in `tree`; {id: status} with id = junit classname + "." + name."""
     argv = [py, "-m", "pytest"] + (targets or [package]) + ["-q", "-p", "no:cacheprovider", "-o", "addopts=",
-                                                             "--junitxml", out_xml, "--no-header", "-W", "ignore"]
+                                                             "--junitxml", out_xml, "--no-header", "-W", "ignore",
+                                                             "--continue-on-collection-errors"]   # a test file that cannot import (the base lacks the module it tests) must not stop the others: without xdist pytest aborts the whole run on one (#1297)
     if workers > 1 and subprocess.run([py, "-c", "import xdist"], capture_output=True).returncode == 0:
         argv += ["-n", str(workers)]
     if subprocess.run([py, "-c", "import pytest_timeout"], capture_output=True).returncode == 0:
         argv += ["--timeout", str(TEST_TIMEOUT_S)]   # a test that never ends (an upstream bug at the base) fails, it does not hang the grade
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "PYTEST_ADDOPTS")}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=tree)
-    subprocess.run(argv, cwd=tree, env=env, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)   # a red suite is data, not an error: the XML says which
+    p = subprocess.run(argv, cwd=tree, env=env, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)   # a red suite is data, not an error: the XML says which
+    if os.environ.get("BENCH_REPLAY_DEBUG"):   # the pytest output of every run, for a host where a build gives an unexpected split (#1297)
+        sys.stderr.write("[replay debug] %s (rc %s) in %s\n%s\n" % (" ".join(argv), p.returncode, tree, p.stdout.decode("utf-8", "replace")[-3000:]))
+    if strict and not os.path.isfile(out_xml):   # build only (a graded repo that breaks pytest is "did not run", not an error): no XML = pytest never ran (not installed in `py`, a bad option): an empty grade would pass as "nothing added" (#1297)
+        raise RuntimeError("pytest wrote no results with %s (rc %s): %s" % (py, p.returncode, p.stdout.decode("utf-8", "replace").strip()[-400:]))
     return parse_junit(out_xml)
 
 
@@ -370,9 +375,9 @@ def build(cache, root=FIXTURE, keep_tests=False):
         for rel in files:
             os.makedirs(os.path.dirname(os.path.join(seed_b, rel)), exist_ok=True)
             shutil.copyfile(os.path.join(root, "reference", rel), os.path.join(seed_b, rel))
-        a = run_pytest(py, os.path.join(root, "seed"), package, os.path.join(work, "a.xml"))
-        b = run_pytest(py, seed_b, package, os.path.join(work, "b.xml"))
-        c = run_pytest(py, os.path.join(root, "reference"), package, os.path.join(work, "c.xml"))
+        a = run_pytest(py, os.path.join(root, "seed"), package, os.path.join(work, "a.xml"), strict=True)
+        b = run_pytest(py, seed_b, package, os.path.join(work, "b.xml"), strict=True)
+        c = run_pytest(py, os.path.join(root, "reference"), package, os.path.join(work, "c.xml"), strict=True)
         added, regression, dropped = split_ids(a, b, c)
         own = owners(repo, [("%02d" % i, it["sha"]) for i, it in enumerate(issues, 1)], package)
         doc = write_hidden(root, added, regression, dropped, own, package, files)

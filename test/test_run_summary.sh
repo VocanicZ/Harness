@@ -21,6 +21,10 @@ for n in a_pass b_fail c_hang; do assert_ok "ran test_$n.sh" grep -qF "== test_$
 assert_ok "ran the .py test too" grep -qF "== test_d_pass.py ==" <<<"$out"
 assert_ok "the hang is reported as a TIMEOUT" grep -qF "TIMEOUT: test_c_hang.sh ran past HARNESS_TEST_TIMEOUT=2s" <<<"$out"
 assert_ok "the summary counts passes" grep -qxF "== run.sh: 2/4 test files passed ==" <<<"$out"
+# #1297: one TIME line per file, with its seconds and exit status, so a Windows cap marker is set from a measurement
+assert_ok "a passing file prints its TIME line" grep -qE '^TIME: test_a_pass\.sh [0-9]+s rc=0$' <<<"$out"
+assert_ok "…a failing one its status" grep -qE '^TIME: test_b_fail\.sh [0-9]+s rc=1$' <<<"$out"
+assert_ok "…and the hang its time at the cap" grep -qE '^TIME: test_c_hang\.sh [0-9]+s rc=124$' <<<"$out"
 assert_ok "the summary names the failing test" grep -qxF "FAILED: test_b_fail.sh" <<<"$out"
 assert_ok "… and the timed-out one" grep -qxF "FAILED: test_c_hang.sh" <<<"$out"
 assert_no "… and no passing one" grep -qE "^FAILED: test_(a_pass|d_pass)" <<<"$out"

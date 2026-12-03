@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# harness-test-timeout-windows: 1200
-# (#1295: smoke/logs/suite-windows-20261202T100705Z.log timed this file out at the default 600 under the full Windows suite)
+# harness-test-timeout-windows: 1100
+# (#1297: measured, isolated on winsma with the per-file TIME line of test/run.sh: slowest 515s over the #1279/#1297 runs, smoke/logs/rtdd-windows-20261203T*-1297-run*.log; the cap is about 2x that, the headroom the full suite needs, which timed this file out at a lower cap in suite-windows-20261202T100705Z.log)
 # test_fleet_migrate.sh — #467 (PRD #464 §4): scripts/fleet-migrate.sh moves every fleet to the
 # one-repo config (HARNESS_UNIT / HARNESS_CHECKOUT, POOL = max(POOL, CAP), no HARNESS_TOPOLOGY, no
 # HARNESS_CAP — CAP is gone, #469) and

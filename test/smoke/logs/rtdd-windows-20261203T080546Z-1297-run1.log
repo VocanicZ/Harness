@@ -1,0 +1,1031 @@
+[08:05:57] run: #1297 on winsma, mode suite: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_zz_probe_1297.sh test_signal_defaults.sh test_bench_replay.py test_bench_fixture.sh test_bench_harness.py test_waitlib.py test_quota_park.sh test_usage_stale.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[08:06:05] lock: hx-lock taken by #1297 (hzhn-harness-i1297)
+[08:06:17] guard: before recorded
+[08:06:48] credentials: before scan recorded
+[08:06:48] exec: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_zz_probe_1297.sh test_signal_defaults.sh test_bench_replay.py test_bench_fixture.sh test_bench_harness.py test_waitlib.py test_quota_park.sh test_usage_stale.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools is the only thing pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[08:06:51] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1297/home | USERPROFILE=C:\hx-1297\home | TMPDIR=C:/hx-1297/tmp
+[08:06:51] == clone issue/1297
+[08:07:28] src at b5d8fda
+[08:07:28] == venv
+[08:08:08] jq = /c/hx-1297/jqbin/jq: jq-1.8.1
+[08:08:10] python3 = /c/hx-1297/venv/Scripts/python3: Python 3.13.5
+[08:08:10] ######## test/run.sh (per-test cap 600s)
+[08:44:33] run.sh finished rc=1 after 2183s
+  [test_bench_fixture.sh]   FAIL: replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported) — expected success from: python3 /c/hx-1297/src/test/test_bench_replay.py
+  [test_bench_harness.py] Traceback (most recent call last):
+######## full run.sh output
+| == test_zz_probe_1297.sh ==
+| DEFSIG: env --default-signal=INT,HUP,QUIT,PIPE,XFSZ
+| -- A: ignored INT/HUP/QUIT outside, DEFSIG, set -m (the real shape)
+| [A] APID=1627 alive-before=y out-so-far: al pid=1627 ppid=1617 
+| [A] rc=0 out: al pid=1627 ppid=1617  detached 
+| -- B: same, but no DEFSIG wrapper
+| [B] APID=1647 alive-before=y out-so-far: al pid=1647 ppid=1637 
+| [B] rc=0 out: al pid=1647 ppid=1637  detached 
+| -- C: no ignore at all, DEFSIG
+| [C] APID=1668 alive-before=y out-so-far: al pid=1668 ppid=1657 
+| [C] rc=0 out: al pid=1668 ppid=1657  detached 
+| -- D: ignore only INT
+| [D] APID=1689 alive-before=y out-so-far: al pid=1689 ppid=1678 
+| [D] rc=0 out: al pid=1689 ppid=1678  detached 
+| ── 0/0 passed
+| TIME: test_zz_probe_1297.sh 58s rc=0
+| == test_signal_defaults.sh ==
+| == helper: DEFSIG restores INT, HUP, QUIT in what it starts ==
+|   ok: (precondition) the probe shell starts with HUP, INT and QUIT ignored
+|   ok: a child through DEFSIG has HUP, INT and QUIT at default
+|   ok: the POSIX branch is not used on a Windows host (SIGPIPE default disposition (MSYS cannot reset an inherited ignore)): the engine takes its Windows branch here
+|   ok: SIGINT is restorable for a child of an INT-ignoring shell here
+| == run.sh: each test starts with the default dispositions ==
+|   ok: a test run by run.sh can still trap SIGINT
+|   ok: …and does not lose it
+| == test_headless_attach.sh under ignored signals ==
+|   ok: it passes, rather than hanging until the timeout kills it (rc 124)
+|   ok: …with no FAIL line
+| == …and when the attach really cannot take SIGINT, it fails bounded ==
+|   ok: it reports FAIL (rc 1) instead of hanging
+|   ok: …naming the attach that did not exit
+|   ok: …and the attach it started is gone
+|   ok: …detaching within 120 s (took 16s)
+| ── 12/12 passed
+| TIME: test_signal_defaults.sh 381s rc=0
+| == test_bench_replay.py ==
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+| ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+| ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': [], 'regression': [], 'dropped': {}})
+| ok   test_classify_tells_behaviour_changes_from_docs_only
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+| ok   test_hidden_takes_the_documented_form_hidden_list_out
+| ok   test_rmtree_removes_a_read_only_tree
+| ok   test_split_ids_is_the_whole_rule
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| replay selftest: ok (0 added, 0 regression hidden tests, tiny)
+| FAIL test_the_reference_passes_everything_and_the_base_fails_every_added_test - KeyError('M02:tiny.tests.test_core.test_clamp_inverted_bounds')
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+| ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+| TIME: test_bench_replay.py 38s rc=1
+| == test_bench_fixture.sh ==
+| === the fixture ships its four parts ===
+|   ok: brief.md
+|   ok: hidden tests
+|   ok: bench/grade.py
+|   ok: reference solution
+| === the reference solution scores 100% ===
+|   ok: grader exits 0
+|   ok: fragment is {passed, failed, total, details, fuzz}
+|   ok: reference: the fuzz ran its cases and found 0 divergences against itself
+|   ok: hidden tests exist (total > 0)
+|   ok: reference: nothing failed
+|   ok: reference: passed == total
+|   ok: reference is built and installed with pip
+|   ok: details lists every test, all passed
+| === the reference also passes when it cannot be pip-installed (PYTHONPATH fallback) ===
+|   ok: no pyproject.toml → falls back to PYTHONPATH
+|   ok: fallback scores 100%
+| === an empty repo scores 0 and does not crash the grader ===
+|   ok: grader exits 0 on an empty repo
+|   ok: empty repo: 0 passed
+|   ok: empty repo: same total as the reference
+|   ok: empty repo: everything failed
+|   ok: a repo with only a README scores 0 too
+| === a broken solution lands strictly between (a hidden test can fail) ===
+|   ok: broken balance: some hidden test fails
+|   ok: broken balance: the rest still pass
+|   ok: passed + failed == total
+| === a broken solution diverges from the reference under the fuzz ===
+|   ok: broken balance: divergences counted, examples recorded
+| === --fuzz-only backfills an arm's results JSON and its grade.json ===
+|   ok: --fuzz-only exits 0
+|   ok: results JSON: fuzz_* replaced, the rest kept
+|   ok: logs/grade.json carries the fuzz fragment too
+|   ok: --arm-json without --fuzz-only → exit 2
+|   ok: --arm-json without a file → exit 2
+| === the grader copies: the graded checkout is left untouched ===
+|   ok: no file added, removed or changed in the graded repo
+| === grader argument checks ===
+|   ok: missing repo dir → exit 2
+|   ok: no argument → exit 2
+| === the brief gives no file layout, test or grading hints ===
+|   ok: brief does not mention hidden tests, the reference or grading
+|   ok: brief names no source/file layout
+|   ok: brief names no hidden test
+| === nothing hidden or reference is reachable from the brief or any run script ===
+|   ok: run.py, armlib.py and the arms never name a fixture's hidden tests, reference or shape file
+|   ok: recorded bench results (raw transcripts, logs) never touched the hidden tests or the reference
+|   ok: engine, skills, prompts, docs: no reference to the hidden tests or reference
+|   ok: reference solution does not embed the hidden tests
+|   ok: hidden tests do not sit in the reference tree
+| === the large fixture ships its parts (#592) ===
+|   ok: large: brief.md
+|   ok: large: change.md
+|   ok: large: shape.json
+|   ok: large: fixture.json
+|   ok: large: fuzz.py
+|   ok: large: hidden/run_hidden.py
+|   ok: large: hidden/support.py
+|   ok: large: reference/pyproject.toml
+|   ok: large: reference/tallybook/__init__.py
+|   ok: large: hidden tests of all 16 modules
+|   ok: large brief does not mention hidden tests, the reference or grading
+|   ok: large change request does not either
+|   ok: large brief names no source/file layout
+|   ok: the brief describes the original behaviour only: no lock date, no half-to-even
+|   ok: the change request carries all three changes
+|   ok: the reference does not embed the hidden tests
+| === the large reference scores 100% in both phases, a broken one does not, an empty repo scores 0 ===
+|   ok: large reference, post-change: nothing failed (on Windows: only the POSIX-signal tests)
+|   ok: large reference: about a thousand hidden tests
+|   ok: large reference is built and installed with pip
+|   ok: every one of the 16 modules is scored, all passed (bar the modules of the Windows-only failures)
+|   ok: large reference: the fuzz ran its cases and found 0 divergences against itself
+|   ok: large reference with TALLYBOOK_PHASE=pre: every pre-change test passes (on Windows: bar the POSIX-signal ones)
+|   ok: the post-change test set is not the pre-change one
+|   ok: the post-change reference fails some pre-change tests: the change request changes behaviour
+|   ok: large: an empty repo scores 0
+|   ok: large: an empty repo has the reference's total
+|   ok: large broken rounding: some hidden test fails
+|   ok: large broken rounding: the rest pass
+|   ok: large broken rounding: the fuzz sees it too
+| === the upstream-replay fixture (#1290): one real project, its next upstream changes, hidden tests that were checked ===
+|   ok: replay: the fixture ships its parts
+|   ok: replay: the committed fixture has the shape the issue states (real size, 30-40 pinned changes after June 2026, checked hidden tests, drops reported)
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+| ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+| ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': [], 'regression': [], 'dropped': {}})
+| ok   test_classify_tells_behaviour_changes_from_docs_only
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+| ok   test_hidden_takes_the_documented_form_hidden_list_out
+| ok   test_rmtree_removes_a_read_only_tree
+| ok   test_split_ids_is_the_whole_rule
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| replay selftest: ok (0 added, 0 regression hidden tests, tiny)
+| FAIL test_the_reference_passes_everything_and_the_base_fails_every_added_test - KeyError('M02:tiny.tests.test_core.test_clamp_inverted_bounds')
+| replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+| FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+| ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+|   FAIL: replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported) — expected success from: python3 /c/hx-1297/src/test/test_bench_replay.py
+| ── 70/71 passed
+| TIME: test_bench_fixture.sh 1349s rc=1
+| == test_bench_harness.py ==
+|   ok: test_a_capped_run_stops_only_the_fleet_it_started
+|   ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
+|   ok: test_a_finished_run_stops_only_the_fleet_it_started
+|   ok: test_a_fleet_that_died_is_restarted_with_recover
+|   ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
+|   ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
+|   ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
+|   ok: test_a_front_door_that_stops_early_gets_the_scripted_reply
+|   ok: test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows
+|   ok: test_claude_config_and_front_restarts_read_the_stream_defensively
+|   ok: test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise
+|   ok: test_isolation_problems_name_any_plugin_and_mcp_servers_and_leave_builtins_and_skills_alone
+|   ok: test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped
+|   ok: test_one_worker_is_the_default_and_harness_3_defaults_to_three
+|   ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
+|   ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
+|   ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
+|   ok: test_session_prefix_is_per_run_and_the_env_scrub_units
+|   ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+|   ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
+| Traceback (most recent call last):
+|   File "C:\hx-1297\src\test\test_bench_harness.py", line 813, in <module>
+|     try: fn(); print(f"  ok: {name}")
+|          ~~^^
+|   File "C:\hx-1297\src\test\test_bench_harness.py", line 733, in test_the_crash_test_ends_the_fleet_with_taskkill_on_native_windows_and_waits_for_it
+|     calls = open(log).read().split("\n")
+|             ~~~~^^^^^
+| FileNotFoundError: [Errno 2] No such file or directory: 'C:\\hx-1297\\tmp\\tmp.cIXFQ4hUJ7\\test_bench_harness.py\\tmp\\tmpjovo986r\\taskkill.log'
+| TIME: test_bench_harness.py 154s rc=1
+| == test_waitlib.py ==
+| == run: a detached job, its exit code, its log tail ==
+|   ok: run prints that the wait is set and tells the lane to end its turn
+|   ok: the spec is a pid wait on the job, with its log and rc file
+|   ok: …and a deadline 1800 seconds out
+|   ok: while the job runs, check says pending (exit 1)
+|   ok: …and fire takes nothing and prints nothing
+|   ok: …the spec stays
+|   ok: the job exits: check says done (exit 0)
+|   ok: …with the job's exit code and its log tail
+|   ok: fire prints `wait done: <condition>, rc=<n>, log tail: …`
+|   ok: …and takes the spec
+|   ok: a second fire finds nothing: the lane is resumed once
+| == fire is atomic: of many callers exactly one gets the message ==
+|   ok: one of eight concurrent fires wins, the others find no spec
+|   ok: claim-file fire: one of eight concurrent fires wins, the others find no spec
+|   ok: …and the claim and the spec are both gone
+|   ok: a claim another fire holds: this one finds no spec to take, and leaves theirs and the spec
+|   ok: …released: fire takes the spec
+| == set: pid, path, regex ==
+|   ok: --pid: pending while the process lives
+|   ok: --pid: done once it exits
+|   ok: --path: pending without the file
+|   ok: --path: done when the file appears
+|   ok: --regex: a line written BEFORE the spec does not match
+|   ok: …nor a line that does not match
+|   ok: …a matching line appended after it does
+|   ok: …and the message carries the log tail
+|   ok: --regex without --log is refused
+|   ok: a spec without a condition is refused
+| == the deadline ==
+|   ok: before the deadline the job is pending
+|   ok: past it the lane is resumed anyway, naming the deadline, with rc=- and an empty tail
+|   ok: no deadline is longer than 24 hours
+|   ok: a spec without one gets 6 hours
+| == the conditions the engine judges: winsma, limit ==
+|   ok: winsma: check leaves it to the engine (exit 3)
+|   ok: …fire does not take it
+|   ok: …the engine fires it with its own reason
+|   ok: limit: the spec holds the earliest time and the account, no deadline
+|   ok: …and is the engine's to judge
+|   ok: fields prints the named fields on one line
+|   ok: limit: a --deadline-s that ends before --until is refused with a clear message
+|   ok: …and no spec is written
+|   ok: …the 24 h cap counts: a deadline clamped to 24 h still ends before an --until further out
+|   ok: limit: a deadline past --until is accepted
+|   ok: limit: no --deadline-s still parks until the reset
+| == the redispatch park (winsma.sh park, #1034) ==
+|   ok: parked lists the redispatch winsma specs only: issue and deadline
+|   ok: forget drops that issue's park and nothing else
+| == a long wait parks the lane (#1154): the slot is freed, the issue handed back ==
+|   ok: limit --until 20h away: the lane is parked, and told to do nothing more
+|   ok: …the spec is resume=redispatch, with the issue, slug, label and the reset time
+|   ok: …a handoff comment (first line the harness-handoff marker) is posted on the issue
+|   ok: …and agent-working is swapped for waiting-quota in ONE edit
+|   ok: parked lists it: issue, cond, not-before
+|   ok: forget drops a quota park too
+|   ok: a wake 30 minutes away keeps the slot: an inject wait, no label
+|   ok: --resume inject keeps the slot however far the wake is
+|   ok: only an implementation lane parks (a review lane keeps its slot)
+|   ok: outside a lane (no issue in the environment) nothing parks
+|   ok: HARNESS_QUOTA_PARK_MIN_S moves the threshold
+|   ok: a pid wait never parks (it can fire at any time; the job is the lane's own)
+|   ok: a file wait with the default deadline does not park (the default is no promise of a long wait)
+|   ok: a file wait with a 20h --deadline-s parks
+|   ok: …and parked reports its cond as file
+| == the park never runs a bare `bash` (#1280): on Windows that is System32's WSL launcher, and every park was refused ==
+| wait set: x; PARKED (#77, waiting-quota): your session ends now and the engine re-dispatches the issue as a resume once the wait is over. Do nothing more: no promise, no further tool calls.
+|   ok: do_park hands its quota-park.sh command to portable.resolve_argv (the program that really runs is the resolver's, not a bare bash)
+|   ok: …and a park whose command succeeds keeps its spec
+|   ok: waitlib.py runs no subprocess through a bare ["bash", …] argv
+| == a parked file wait must not point where the session reap deletes (#1275) ==
+|   ok: a parking --path under the lane TMPDIR is refused: no spec, no gh call
+|   ok: …the refusal names the path, the session end, setsid and --resume inject (the lane TMPDIR)
+|   ok: a parking --path under the worktree is refused: no spec, no gh call
+|   ok: …the refusal names the path, the session end, setsid and --resume inject (the worktree)
+|   ok: a durable --path with --log under the lane TMPDIR is refused too
+|   ok: a durable --path with --rc-file under the lane TMPDIR is refused too
+|   ok: the lane's $TMPDIR (when it is <root>/hzt-*) counts too: a path under a TMPDIR that is not the cksum one is refused
+|   ok: --resume inject under the lane TMPDIR still works: the session stays alive
+|   ok: a short wait under the lane TMPDIR still works: it does not park
+|   ok: a parking --path on a durable dir still parks
+| == a file wait whose producer is gone is done (#1275) ==
+|   ok: a live producer dir, no pid, no file yet: pending (as before)
+|   ok: the watched file's parent directory was removed: done at once, reason says the producer is gone
+|   ok: set --producer-pid records the producer pid
+|   ok: a recorded producer pid that is dead and no file: done, reason names the pid
+|   ok: …but once the file is there the old reason holds (file appeared)
+|   ok: a live producer pid, no file: pending
+|   ok: a producer pid from a foreign pid namespace whose init is still up is not judged dead: waits for its file or deadline
+|   ok: …and its deadline still ends it
+|   ok: a dirty worktree refuses the park, naming the fix and the way out
+|   ok: …writing no spec and swapping no label: the lane keeps its slot and session
+|   ok: an unpushed HEAD refuses the park too
+| == a native Windows job is judged by its Windows pid, not an MSYS pid (#1109) ==
+|   ok: a spec with a winpid is pending when its Windows process is alive
+|   ok: a spec with a winpid is done when its Windows process is gone
+|   ok: …and the Windows pid is the one asked about
+|   ok: a spec with no winpid (an MSYS or POSIX pid) is still read as before: a dead pid is done
+| == a pid from another pid namespace is never judged on this host (#1228) ==
+|   ok: a foreign-namespace pid that does not exist on this host stays pending: no early wake
+|   ok: …until its deadline passes
+|   ok: a foreign-namespace pid that is alive here (an unrelated process) is not taken for the job
+|   ok: …and either spec is done as soon as its rc file exists, whatever the pid looks like
+|   ok: …fire names the rc from the rc file
+|   ok: no /proc/self/ns/pid here: a spec without pidns is judged as before
+| == #1291: a producer in a pid namespace that is gone is gone, whatever the inode says now ==
+|   ok: a spec written in another pid namespace, with no process left in it and no file: gone at once (not skipped as foreign_pidns)
+|   ok: the inode now belongs to a LATER lane (its init started at another time): the producer's namespace is gone, not alive
+|   ok: members of the namespace but its init not readable: unknown, so not gone
+|   ok: a spec that recorded no init start cannot tell a reused inode from its own: a live-looking namespace is never gone
+|   ok: …but a namespace with no member at all is gone whatever was recorded
+|   ok: no /proc to read: unknown, never gone
+| == #1291: a parking --producer-pid that is a process of the lane's own session is refused ==
+| == #1291: harness-wait spawn — a job the ENGINE starts on the host, outside the lane's session ==
+|   ok: spawn writes ONE request under <run dir>/spawn/ and waits for the engine
+|   ok: …it names the command, log, rc file, done file, session, cwd and only the --env it was given
+|   ok: …and carries nothing of the lane's HARNESS_SESSION
+|   ok: …the lane's spawn is still waiting: no ack yet
+|   ok: spawn-ack (the engine's half) records the host pid
+|   ok: …spawn returns once acked, naming the job id and the host pid
+|   ok: set --producer-job records the HOST pid, the host's pid namespace and the producer's start time
+|   ok: …the live host job: pending
+|   ok: …and gone once the host job died with no done file
+|   ok: set --producer-job for a job that was never acked is refused
+|   ok: no ack in time: spawn fails (the lane keeps its session) and withdraws its request
+|   ok: an engine that could not start the job says so: spawn fails with its reason
+|   ok: spawn-list shows no served request
+|   ok: _exec --done writes the rc file, then the done file, whatever the exit code
+| ── 112/112 passed
+| TIME: test_waitlib.py 50s rc=0
+| == test_quota_park.sh ==
+| === 1. the label keeps an issue out of dispatch; the freed slot goes to the next ready issue ===
+|   ok: a quota-parked issue is never dispatched; the slot goes to the next claimable issue
+|   ok: ...with nothing else claimable nothing is dispatched
+|   ok: a parked issue is not reported STUCK by status
+|   ok: the bug lane leaves a quota-parked bug alone too
+|   ok: issuelib waiting-quota lists the parked issue
+|   ok: ...and the winsma list does not
+|   ok: the label gone: dispatched, once
+| === 2. ACCEPTANCE: a parked session is DONE, its slot is freed (count_team_sessions drops), never PAUSED ===
+|   ok: mid-swap (still agent-working): the lane is left alone
+|   ok: waiting-quota, no agent-working: the session's goal is satisfied
+|   ok: before the park: two sessions hold two slots
+|   ok: check_session_goal ends the parked lane's session
+|   ok: count_team_sessions drops: the slot is free
+|   ok: the #417 self-park nudge never touches a parked issue
+| === 3. ACCEPTANCE: at the reset the parked issue is re-dispatched exactly once, as a resume; not before ===
+|   ok: the park spec is in the run dir
+|   ok: two hours before the reset: not woken
+|   ok: the reset passed: exactly one label removed
+|   ok: ...the one of #222
+|   ok: one wait_done event
+|   ok: ...the log says why
+|   ok: ...and the spent park spec is forgotten
+|   ok: a laggy snapshot does not wake it again
+|   ok: #222 is dispatched with the rest, once
+|   ok: ...through the resume path, from the pushed branch
+| === 4. a usage hold, a stagger and a late snapshot: the wake waits for each ===
+|   ok: acctA is on a usage hold: #222 stays parked; #333 (acctB, no hold) is woken
+|   ok: ...#333 is the one woken
+|   ok: the hold cleared: #222 is woken at the next tick
+|   ok: two parks due in the same tick: staggered, one wake (the other waits for the next window)
+|   ok: ...and the next tick wakes the other
+|   ok: a label with no spec on this host (a lost run dir) is woken, not parked for ever
+|   ok: no parked issue: no gh call at all
+| === 5. a file park wakes when its file appears, or its deadline passes ===
+|   ok: the file is not there: still parked
+|   ok: the file appeared: woken
+| === 5a. a file park whose job is gone is woken at once, with a comment (#1275) ===
+|   ok: the job dir is there, no file: still parked
+|   ok: ...and no comment
+|   ok: the job's directory is gone: woken on the next tick, long before the deadline
+|   ok: ...with ONE comment on the issue
+| gh issue comment 222 -R acme/widget --body The job this issue was parked for died before it finished (producer gone: C:\hx-1297\tmp\tmp.cIXFQ4hUJ7\test_quota_park.sh\tmp\tmp.Zug5ZxHHu2\job no longer exists, so C:\hx-1297\tmp\tmp.cIXFQ4hUJ7\test_quota_park.sh\tmp\tmp.Zug5ZxHHu2\job\drive.out.rc can never appear). The run is lost: restart it when this issue resumes, keep its files outside $TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), and start it with `harness-wait spawn` so the engine runs it on the host: a job the lane starts itself, detached or not, is killed when the session ends (#1275, #1291).
+|   ok: ...saying the run died and must be restarted
+|   ok: ...and the log names the reason
+|   ok: a recorded producer pid that is dead, no file: woken
+|   ok: ...with the pid in the comment
+|   ok: the file appeared: woken as before
+|   ok: ...with no 'job died' comment
+|   ok: ...and the old reason in the log
+| === 5a2. a producer recorded in another pid namespace that is gone wakes the issue at the next tick, not at the deadline (#1291) ===
+|   ok: the lane's pid namespace is gone (no process in it), no file: woken, not skipped as foreign_pidns
+|   ok: ...with the 'job died' comment
+|   ok: ...which names the sanctioned spawn
+| === 5b. scripts/quota-park.sh itself: the handoff, one label edit, and the refusals ===
+| warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+|   ok: a clean, pushed branch parks
+|   ok: ...the handoff comment leads with the harness-handoff marker for the issue and branch
+|   ok: ...and says when the issue is re-dispatched
+|   ok: ...ONE label edit
+|   ok: ...that swaps agent-working for waiting-quota
+|   ok: a dirty worktree is refused
+|   ok: ...saying why
+|   ok: ...with no gh call: the lane keeps agent-working
+| warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+|   ok: an unpushed HEAD is refused
+|   ok: ...saying so
+|   ok: HARNESS_PARK_CHECK_PUSHED=0 skips the push check
+|   ok: a non-numeric issue is refused
+| === 6. wired into the pool's chores, the label is seeded, configurable and documented ===
+|   ok: worker_chores runs quota_wake_tick
+|   ok: the label defaults to waiting-quota
+|   ok: seed.sh seeds it
+|   ok: init.sh writes it
+|   ok: docs/reference.md documents the label
+|   ok: the LONG WAITS prompt tells a lane to park a wait that is hours away
+| ── 64/64 passed
+| TIME: test_quota_park.sh 82s rc=0
+| == test_usage_stale.sh ==
+|   ok: stale 70% (threshold 90): no hold
+|   ok: the stale line is logged once over two polls
+|   ok: the stale line names account, window, age and pct
+|   ok: the stale line says what still checkpoints
+|   ok: a usage_stale event is recorded
+|   ok: one usage_stale event per episode
+|   ok: usage_report marks it STALE with its age
+|   ok: a new stale episode is logged again
+|   ok: a fresh reading is not marked STALE
+|   ok: stale 95% with a future reset: the hold opens
+|   ok: …and the live sessions are checkpointed
+|   ok: held at 95%
+|   ok: the drop goes stale at a lower number: the hold is kept
+|   ok: a reading taken after the hold opened but itself stale does not release it
+|   ok: the drop disappears (future reset): the hold is kept
+|   ok: a FRESH reading below the threshold releases it
+|   ok: re-held
+|   ok: the recorded reset passed: released
+|   ok: junk / missing / dir-less registry entries are skipped, never fatal
+|   ok: the sibling's fresh 91% beats our old 70%
+|   ok: the hold opens on the sibling's reading
+|   ok: our fresh 50% beats a sibling's older 60%
+|   ok: a sibling's drop is a reading when we have none
+|   ok: accounts stay apart
+|   ok: no registry: only our own drops (none here)
+|   ok: a sibling whose run_dir is spelled /msys/… is still read (native_path)
+|   ok: the adapter reports the reading's own at
+|   ok: one_readings age is the sibling's (120s + 56s run so far), not our drop's mtime (30h): got '175'
+|   ok: one_readings still reports the winning reading
+|   ok: one_readings keeps its 6 columns
+| ── 30/30 passed
+| TIME: test_usage_stale.sh 62s rc=0
+| == run.sh: 5/8 test files passed ==
+| FAILED: test_bench_replay.py
+| FAILED: test_bench_fixture.sh
+| FAILED: test_bench_harness.py
+######## end of run.sh output
+== run.sh: each test starts with the default dispositions ==
+  ok: a test run by run.sh can still trap SIGINT
+  ok: …and does not lose it
+== test_headless_attach.sh under ignored signals ==
+  ok: it passes, rather than hanging until the timeout kills it (rc 124)
+  ok: …with no FAIL line
+== …and when the attach really cannot take SIGINT, it fails bounded ==
+  ok: it reports FAIL (rc 1) instead of hanging
+  ok: …naming the attach that did not exit
+  ok: …and the attach it started is gone
+  ok: …detaching within 120 s (took 16s)
+── 12/12 passed
+TIME: test_signal_defaults.sh 381s rc=0
+== test_bench_replay.py ==
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': [], 'regression': [], 'dropped': {}})
+ok   test_classify_tells_behaviour_changes_from_docs_only
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+ok   test_hidden_takes_the_documented_form_hidden_list_out
+ok   test_rmtree_removes_a_read_only_tree
+ok   test_split_ids_is_the_whole_rule
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+replay selftest: ok (0 added, 0 regression hidden tests, tiny)
+FAIL test_the_reference_passes_everything_and_the_base_fails_every_added_test - KeyError('M02:tiny.tests.test_core.test_clamp_inverted_bounds')
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+TIME: test_bench_replay.py 38s rc=1
+== test_bench_fixture.sh ==
+=== the fixture ships its four parts ===
+  ok: brief.md
+  ok: hidden tests
+  ok: bench/grade.py
+  ok: reference solution
+=== the reference solution scores 100% ===
+  ok: grader exits 0
+  ok: fragment is {passed, failed, total, details, fuzz}
+  ok: reference: the fuzz ran its cases and found 0 divergences against itself
+  ok: hidden tests exist (total > 0)
+  ok: reference: nothing failed
+  ok: reference: passed == total
+  ok: reference is built and installed with pip
+  ok: details lists every test, all passed
+=== the reference also passes when it cannot be pip-installed (PYTHONPATH fallback) ===
+  ok: no pyproject.toml → falls back to PYTHONPATH
+  ok: fallback scores 100%
+=== an empty repo scores 0 and does not crash the grader ===
+  ok: grader exits 0 on an empty repo
+  ok: empty repo: 0 passed
+  ok: empty repo: same total as the reference
+  ok: empty repo: everything failed
+  ok: a repo with only a README scores 0 too
+=== a broken solution lands strictly between (a hidden test can fail) ===
+  ok: broken balance: some hidden test fails
+  ok: broken balance: the rest still pass
+  ok: passed + failed == total
+=== a broken solution diverges from the reference under the fuzz ===
+  ok: broken balance: divergences counted, examples recorded
+=== --fuzz-only backfills an arm's results JSON and its grade.json ===
+  ok: --fuzz-only exits 0
+  ok: results JSON: fuzz_* replaced, the rest kept
+  ok: logs/grade.json carries the fuzz fragment too
+  ok: --arm-json without --fuzz-only → exit 2
+  ok: --arm-json without a file → exit 2
+=== the grader copies: the graded checkout is left untouched ===
+  ok: no file added, removed or changed in the graded repo
+=== grader argument checks ===
+  ok: missing repo dir → exit 2
+  ok: no argument → exit 2
+=== the brief gives no file layout, test or grading hints ===
+  ok: brief does not mention hidden tests, the reference or grading
+  ok: brief names no source/file layout
+  ok: brief names no hidden test
+=== nothing hidden or reference is reachable from the brief or any run script ===
+  ok: run.py, armlib.py and the arms never name a fixture's hidden tests, reference or shape file
+  ok: recorded bench results (raw transcripts, logs) never touched the hidden tests or the reference
+  ok: engine, skills, prompts, docs: no reference to the hidden tests or reference
+  ok: reference solution does not embed the hidden tests
+  ok: hidden tests do not sit in the reference tree
+=== the large fixture ships its parts (#592) ===
+  ok: large: brief.md
+  ok: large: change.md
+  ok: large: shape.json
+  ok: large: fixture.json
+  ok: large: fuzz.py
+  ok: large: hidden/run_hidden.py
+  ok: large: hidden/support.py
+  ok: large: reference/pyproject.toml
+  ok: large: reference/tallybook/__init__.py
+  ok: large: hidden tests of all 16 modules
+  ok: large brief does not mention hidden tests, the reference or grading
+  ok: large change request does not either
+  ok: large brief names no source/file layout
+  ok: the brief describes the original behaviour only: no lock date, no half-to-even
+  ok: the change request carries all three changes
+  ok: the reference does not embed the hidden tests
+=== the large reference scores 100% in both phases, a broken one does not, an empty repo scores 0 ===
+  ok: large reference, post-change: nothing failed (on Windows: only the POSIX-signal tests)
+  ok: large reference: about a thousand hidden tests
+  ok: large reference is built and installed with pip
+  ok: every one of the 16 modules is scored, all passed (bar the modules of the Windows-only failures)
+  ok: large reference: the fuzz ran its cases and found 0 divergences against itself
+  ok: large reference with TALLYBOOK_PHASE=pre: every pre-change test passes (on Windows: bar the POSIX-signal ones)
+  ok: the post-change test set is not the pre-change one
+  ok: the post-change reference fails some pre-change tests: the change request changes behaviour
+  ok: large: an empty repo scores 0
+  ok: large: an empty repo has the reference's total
+  ok: large broken rounding: some hidden test fails
+  ok: large broken rounding: the rest pass
+  ok: large broken rounding: the fuzz sees it too
+=== the upstream-replay fixture (#1290): one real project, its next upstream changes, hidden tests that were checked ===
+  ok: replay: the fixture ships its parts
+  ok: replay: the committed fixture has the shape the issue states (real size, 30-40 pinned changes after June 2026, checked hidden tests, drops reported)
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+warning: --filter is ignored in local clones; use file:// instead.
+ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': [], 'regression': [], 'dropped': {}})
+ok   test_classify_tells_behaviour_changes_from_docs_only
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+ok   test_hidden_takes_the_documented_form_hidden_list_out
+ok   test_rmtree_removes_a_read_only_tree
+ok   test_split_ids_is_the_whole_rule
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+replay selftest: ok (0 added, 0 regression hidden tests, tiny)
+FAIL test_the_reference_passes_everything_and_the_base_fails_every_added_test - KeyError('M02:tiny.tests.test_core.test_clamp_inverted_bounds')
+replay: 3 issues, 2 test files, 0 added, 0 regression, 0 dropped
+FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+  FAIL: replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported) — expected success from: python3 /c/hx-1297/src/test/test_bench_replay.py
+── 70/71 passed
+TIME: test_bench_fixture.sh 1349s rc=1
+== test_bench_harness.py ==
+  ok: test_a_capped_run_stops_only_the_fleet_it_started
+  ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
+  ok: test_a_finished_run_stops_only_the_fleet_it_started
+  ok: test_a_fleet_that_died_is_restarted_with_recover
+  ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
+  ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
+  ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
+  ok: test_a_front_door_that_stops_early_gets_the_scripted_reply
+  ok: test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows
+  ok: test_claude_config_and_front_restarts_read_the_stream_defensively
+  ok: test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise
+  ok: test_isolation_problems_name_any_plugin_and_mcp_servers_and_leave_builtins_and_skills_alone
+  ok: test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped
+  ok: test_one_worker_is_the_default_and_harness_3_defaults_to_three
+  ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
+  ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
+  ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
+  ok: test_session_prefix_is_per_run_and_the_env_scrub_units
+  ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+  ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
+Traceback (most recent call last):
+  File "C:\hx-1297\src\test\test_bench_harness.py", line 813, in <module>
+    try: fn(); print(f"  ok: {name}")
+         ~~^^
+  File "C:\hx-1297\src\test\test_bench_harness.py", line 733, in test_the_crash_test_ends_the_fleet_with_taskkill_on_native_windows_and_waits_for_it
+    calls = open(log).read().split("\n")
+            ~~~~^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'C:\\hx-1297\\tmp\\tmp.cIXFQ4hUJ7\\test_bench_harness.py\\tmp\\tmpjovo986r\\taskkill.log'
+TIME: test_bench_harness.py 154s rc=1
+== test_waitlib.py ==
+== run: a detached job, its exit code, its log tail ==
+  ok: run prints that the wait is set and tells the lane to end its turn
+  ok: the spec is a pid wait on the job, with its log and rc file
+  ok: …and a deadline 1800 seconds out
+  ok: while the job runs, check says pending (exit 1)
+  ok: …and fire takes nothing and prints nothing
+  ok: …the spec stays
+  ok: the job exits: check says done (exit 0)
+  ok: …with the job's exit code and its log tail
+  ok: fire prints `wait done: <condition>, rc=<n>, log tail: …`
+  ok: …and takes the spec
+  ok: a second fire finds nothing: the lane is resumed once
+== fire is atomic: of many callers exactly one gets the message ==
+  ok: one of eight concurrent fires wins, the others find no spec
+  ok: claim-file fire: one of eight concurrent fires wins, the others find no spec
+  ok: …and the claim and the spec are both gone
+  ok: a claim another fire holds: this one finds no spec to take, and leaves theirs and the spec
+  ok: …released: fire takes the spec
+== set: pid, path, regex ==
+  ok: --pid: pending while the process lives
+  ok: --pid: done once it exits
+  ok: --path: pending without the file
+  ok: --path: done when the file appears
+  ok: --regex: a line written BEFORE the spec does not match
+  ok: …nor a line that does not match
+  ok: …a matching line appended after it does
+  ok: …and the message carries the log tail
+  ok: --regex without --log is refused
+  ok: a spec without a condition is refused
+== the deadline ==
+  ok: before the deadline the job is pending
+  ok: past it the lane is resumed anyway, naming the deadline, with rc=- and an empty tail
+  ok: no deadline is longer than 24 hours
+  ok: a spec without one gets 6 hours
+== the conditions the engine judges: winsma, limit ==
+  ok: winsma: check leaves it to the engine (exit 3)
+  ok: …fire does not take it
+  ok: …the engine fires it with its own reason
+  ok: limit: the spec holds the earliest time and the account, no deadline
+  ok: …and is the engine's to judge
+  ok: fields prints the named fields on one line
+  ok: limit: a --deadline-s that ends before --until is refused with a clear message
+  ok: …and no spec is written
+  ok: …the 24 h cap counts: a deadline clamped to 24 h still ends before an --until further out
+  ok: limit: a deadline past --until is accepted
+  ok: limit: no --deadline-s still parks until the reset
+== the redispatch park (winsma.sh park, #1034) ==
+  ok: parked lists the redispatch winsma specs only: issue and deadline
+  ok: forget drops that issue's park and nothing else
+== a long wait parks the lane (#1154): the slot is freed, the issue handed back ==
+  ok: limit --until 20h away: the lane is parked, and told to do nothing more
+  ok: …the spec is resume=redispatch, with the issue, slug, label and the reset time
+  ok: …a handoff comment (first line the harness-handoff marker) is posted on the issue
+  ok: …and agent-working is swapped for waiting-quota in ONE edit
+  ok: parked lists it: issue, cond, not-before
+  ok: forget drops a quota park too
+  ok: a wake 30 minutes away keeps the slot: an inject wait, no label
+  ok: --resume inject keeps the slot however far the wake is
+  ok: only an implementation lane parks (a review lane keeps its slot)
+  ok: outside a lane (no issue in the environment) nothing parks
+  ok: HARNESS_QUOTA_PARK_MIN_S moves the threshold
+  ok: a pid wait never parks (it can fire at any time; the job is the lane's own)
+  ok: a file wait with the default deadline does not park (the default is no promise of a long wait)
+  ok: a file wait with a 20h --deadline-s parks
+  ok: …and parked reports its cond as file
+== the park never runs a bare `bash` (#1280): on Windows that is System32's WSL launcher, and every park was refused ==
+wait set: x; PARKED (#77, waiting-quota): your session ends now and the engine re-dispatches the issue as a resume once the wait is over. Do nothing more: no promise, no further tool calls.
+  ok: do_park hands its quota-park.sh command to portable.resolve_argv (the program that really runs is the resolver's, not a bare bash)
+  ok: …and a park whose command succeeds keeps its spec
+  ok: waitlib.py runs no subprocess through a bare ["bash", …] argv
+== a parked file wait must not point where the session reap deletes (#1275) ==
+  ok: a parking --path under the lane TMPDIR is refused: no spec, no gh call
+  ok: …the refusal names the path, the session end, setsid and --resume inject (the lane TMPDIR)
+  ok: a parking --path under the worktree is refused: no spec, no gh call
+  ok: …the refusal names the path, the session end, setsid and --resume inject (the worktree)
+  ok: a durable --path with --log under the lane TMPDIR is refused too
+  ok: a durable --path with --rc-file under the lane TMPDIR is refused too
+  ok: the lane's $TMPDIR (when it is <root>/hzt-*) counts too: a path under a TMPDIR that is not the cksum one is refused
+  ok: --resume inject under the lane TMPDIR still works: the session stays alive
+  ok: a short wait under the lane TMPDIR still works: it does not park
+  ok: a parking --path on a durable dir still parks
+== a file wait whose producer is gone is done (#1275) ==
+  ok: a live producer dir, no pid, no file yet: pending (as before)
+  ok: the watched file's parent directory was removed: done at once, reason says the producer is gone
+  ok: set --producer-pid records the producer pid
+  ok: a recorded producer pid that is dead and no file: done, reason names the pid
+  ok: …but once the file is there the old reason holds (file appeared)
+  ok: a live producer pid, no file: pending
+  ok: a producer pid from a foreign pid namespace whose init is still up is not judged dead: waits for its file or deadline
+  ok: …and its deadline still ends it
+  ok: a dirty worktree refuses the park, naming the fix and the way out
+  ok: …writing no spec and swapping no label: the lane keeps its slot and session
+  ok: an unpushed HEAD refuses the park too
+== a native Windows job is judged by its Windows pid, not an MSYS pid (#1109) ==
+  ok: a spec with a winpid is pending when its Windows process is alive
+  ok: a spec with a winpid is done when its Windows process is gone
+  ok: …and the Windows pid is the one asked about
+  ok: a spec with no winpid (an MSYS or POSIX pid) is still read as before: a dead pid is done
+== a pid from another pid namespace is never judged on this host (#1228) ==
+  ok: a foreign-namespace pid that does not exist on this host stays pending: no early wake
+  ok: …until its deadline passes
+  ok: a foreign-namespace pid that is alive here (an unrelated process) is not taken for the job
+  ok: …and either spec is done as soon as its rc file exists, whatever the pid looks like
+  ok: …fire names the rc from the rc file
+  ok: no /proc/self/ns/pid here: a spec without pidns is judged as before
+== #1291: a producer in a pid namespace that is gone is gone, whatever the inode says now ==
+  ok: a spec written in another pid namespace, with no process left in it and no file: gone at once (not skipped as foreign_pidns)
+  ok: the inode now belongs to a LATER lane (its init started at another time): the producer's namespace is gone, not alive
+  ok: members of the namespace but its init not readable: unknown, so not gone
+  ok: a spec that recorded no init start cannot tell a reused inode from its own: a live-looking namespace is never gone
+  ok: …but a namespace with no member at all is gone whatever was recorded
+  ok: no /proc to read: unknown, never gone
+== #1291: a parking --producer-pid that is a process of the lane's own session is refused ==
+== #1291: harness-wait spawn — a job the ENGINE starts on the host, outside the lane's session ==
+  ok: spawn writes ONE request under <run dir>/spawn/ and waits for the engine
+  ok: …it names the command, log, rc file, done file, session, cwd and only the --env it was given
+  ok: …and carries nothing of the lane's HARNESS_SESSION
+  ok: …the lane's spawn is still waiting: no ack yet
+  ok: spawn-ack (the engine's half) records the host pid
+  ok: …spawn returns once acked, naming the job id and the host pid
+  ok: set --producer-job records the HOST pid, the host's pid namespace and the producer's start time
+  ok: …the live host job: pending
+  ok: …and gone once the host job died with no done file
+  ok: set --producer-job for a job that was never acked is refused
+  ok: no ack in time: spawn fails (the lane keeps its session) and withdraws its request
+  ok: an engine that could not start the job says so: spawn fails with its reason
+  ok: spawn-list shows no served request
+  ok: _exec --done writes the rc file, then the done file, whatever the exit code
+── 112/112 passed
+TIME: test_waitlib.py 50s rc=0
+== test_quota_park.sh ==
+=== 1. the label keeps an issue out of dispatch; the freed slot goes to the next ready issue ===
+  ok: a quota-parked issue is never dispatched; the slot goes to the next claimable issue
+  ok: ...with nothing else claimable nothing is dispatched
+  ok: a parked issue is not reported STUCK by status
+  ok: the bug lane leaves a quota-parked bug alone too
+  ok: issuelib waiting-quota lists the parked issue
+  ok: ...and the winsma list does not
+  ok: the label gone: dispatched, once
+=== 2. ACCEPTANCE: a parked session is DONE, its slot is freed (count_team_sessions drops), never PAUSED ===
+  ok: mid-swap (still agent-working): the lane is left alone
+  ok: waiting-quota, no agent-working: the session's goal is satisfied
+  ok: before the park: two sessions hold two slots
+  ok: check_session_goal ends the parked lane's session
+  ok: count_team_sessions drops: the slot is free
+  ok: the #417 self-park nudge never touches a parked issue
+=== 3. ACCEPTANCE: at the reset the parked issue is re-dispatched exactly once, as a resume; not before ===
+  ok: the park spec is in the run dir
+  ok: two hours before the reset: not woken
+  ok: the reset passed: exactly one label removed
+  ok: ...the one of #222
+  ok: one wait_done event
+  ok: ...the log says why
+  ok: ...and the spent park spec is forgotten
+  ok: a laggy snapshot does not wake it again
+  ok: #222 is dispatched with the rest, once
+  ok: ...through the resume path, from the pushed branch
+=== 4. a usage hold, a stagger and a late snapshot: the wake waits for each ===
+  ok: acctA is on a usage hold: #222 stays parked; #333 (acctB, no hold) is woken
+  ok: ...#333 is the one woken
+  ok: the hold cleared: #222 is woken at the next tick
+  ok: two parks due in the same tick: staggered, one wake (the other waits for the next window)
+  ok: ...and the next tick wakes the other
+  ok: a label with no spec on this host (a lost run dir) is woken, not parked for ever
+  ok: no parked issue: no gh call at all
+=== 5. a file park wakes when its file appears, or its deadline passes ===
+  ok: the file is not there: still parked
+  ok: the file appeared: woken
+=== 5a. a file park whose job is gone is woken at once, with a comment (#1275) ===
+  ok: the job dir is there, no file: still parked
+  ok: ...and no comment
+  ok: the job's directory is gone: woken on the next tick, long before the deadline
+  ok: ...with ONE comment on the issue
+gh issue comment 222 -R acme/widget --body The job this issue was parked for died before it finished (producer gone: C:\hx-1297\tmp\tmp.cIXFQ4hUJ7\test_quota_park.sh\tmp\tmp.Zug5ZxHHu2\job no longer exists, so C:\hx-1297\tmp\tmp.cIXFQ4hUJ7\test_quota_park.sh\tmp\tmp.Zug5ZxHHu2\job\drive.out.rc can never appear). The run is lost: restart it when this issue resumes, keep its files outside $TMPDIR, the scratchpad and the worktree (they are removed when a parked session ends), and start it with `harness-wait spawn` so the engine runs it on the host: a job the lane starts itself, detached or not, is killed when the session ends (#1275, #1291).
+  ok: ...saying the run died and must be restarted
+  ok: ...and the log names the reason
+  ok: a recorded producer pid that is dead, no file: woken
+  ok: ...with the pid in the comment
+  ok: the file appeared: woken as before
+  ok: ...with no 'job died' comment
+  ok: ...and the old reason in the log
+=== 5a2. a producer recorded in another pid namespace that is gone wakes the issue at the next tick, not at the deadline (#1291) ===
+  ok: the lane's pid namespace is gone (no process in it), no file: woken, not skipped as foreign_pidns
+  ok: ...with the 'job died' comment
+  ok: ...which names the sanctioned spawn
+=== 5b. scripts/quota-park.sh itself: the handoff, one label edit, and the refusals ===
+warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+  ok: a clean, pushed branch parks
+  ok: ...the handoff comment leads with the harness-handoff marker for the issue and branch
+  ok: ...and says when the issue is re-dispatched
+  ok: ...ONE label edit
+  ok: ...that swaps agent-working for waiting-quota
+  ok: a dirty worktree is refused
+  ok: ...saying why
+  ok: ...with no gh call: the lane keeps agent-working
+warning: in the working copy of 'f', LF will be replaced by CRLF the next time Git touches it
+  ok: an unpushed HEAD is refused
+  ok: ...saying so
+  ok: HARNESS_PARK_CHECK_PUSHED=0 skips the push check
+  ok: a non-numeric issue is refused
+=== 6. wired into the pool's chores, the label is seeded, configurable and documented ===
+  ok: worker_chores runs quota_wake_tick
+  ok: the label defaults to waiting-quota
+  ok: seed.sh seeds it
+  ok: init.sh writes it
+  ok: docs/reference.md documents the label
+  ok: the LONG WAITS prompt tells a lane to park a wait that is hours away
+── 64/64 passed
+TIME: test_quota_park.sh 82s rc=0
+== test_usage_stale.sh ==
+  ok: stale 70% (threshold 90): no hold
+  ok: the stale line is logged once over two polls
+  ok: the stale line names account, window, age and pct
+  ok: the stale line says what still checkpoints
+  ok: a usage_stale event is recorded
+  ok: one usage_stale event per episode
+  ok: usage_report marks it STALE with its age
+  ok: a new stale episode is logged again
+  ok: a fresh reading is not marked STALE
+  ok: stale 95% with a future reset: the hold opens
+  ok: …and the live sessions are checkpointed
+  ok: held at 95%
+  ok: the drop goes stale at a lower number: the hold is kept
+  ok: a reading taken after the hold opened but itself stale does not release it
+  ok: the drop disappears (future reset): the hold is kept
+  ok: a FRESH reading below the threshold releases it
+  ok: re-held
+  ok: the recorded reset passed: released
+  ok: junk / missing / dir-less registry entries are skipped, never fatal
+  ok: the sibling's fresh 91% beats our old 70%
+  ok: the hold opens on the sibling's reading
+  ok: our fresh 50% beats a sibling's older 60%
+  ok: a sibling's drop is a reading when we have none
+  ok: accounts stay apart
+  ok: no registry: only our own drops (none here)
+  ok: a sibling whose run_dir is spelled /msys/… is still read (native_path)
+  ok: the adapter reports the reading's own at
+  ok: one_readings age is the sibling's (120s + 56s run so far), not our drop's mtime (30h): got '175'
+  ok: one_readings still reports the winning reading
+  ok: one_readings keeps its 6 columns
+── 30/30 passed
+TIME: test_usage_stale.sh 62s rc=0
+== run.sh: 5/8 test files passed ==
+FAILED: test_bench_replay.py
+FAILED: test_bench_fixture.sh
+FAILED: test_bench_harness.py
+SUITE-RESULT 3 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1297
+credentials: GH_TOKEN written nowhere new
+[08:46:37] cleanup: winsma clean (no hx-1297, lock released, no run task or process)
+[08:46:37] run: OK

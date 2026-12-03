@@ -133,8 +133,11 @@ for t in "${TESTS[@]}"; do
     echo "FAIL: $t defines $late after its if __name__ == \"__main__\": runner, so python3 would never run it: move the runner to the end of the file"
     FAILED+=("$t"); rc=1; rm -rf "${TMPROOT:?}/$t"; continue
   fi
+  t0=$SECONDS
   case "$t" in *.py) "${tcap[@]}" "${DEFSIG[@]}" python3 "$t";; *) "${tcap[@]}" "${DEFSIG[@]}" bash "$t";; esac
   trc=$?
+  # #1297: how long each file took, so a `# harness-test-timeout-windows:` marker is set from a measurement (grep '^TIME:').
+  echo "TIME: $t $((SECONDS - t0))s rc=$trc"
   if (( trc != 0 )); then rc=1; FAILED+=("$t"); (( trc == 124 )) && echo "TIMEOUT: $t ran past HARNESS_TEST_TIMEOUT=${tlim}s"; fi
   rm -rf "${TMPROOT:?}/$t"
 done
