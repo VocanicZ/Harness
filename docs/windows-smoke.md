@@ -435,6 +435,11 @@ short before a verdict (a pre-#1033 branch against the FIFO lock, then the idle-
 than an hour should be started on a branch rebased onto `origin/main`.
 `HX_VERBOSE=1` makes `suite.sh` print run.sh's whole output (`| `-prefixed) after the summary, to read why a red file is red.
 
+Every run's log lists run.sh's `TIME: <file> <seconds>s rc=<n>` lines (#1298), with or without `HX_VERBOSE=1`. `bash scripts/windows-caps.sh <log>` compares each
+`# harness-test-timeout-windows:` marker with the file's time there: `RAISE` for a time over half the cap (a marker holds about twice the slowest run), `LOWER` for a marker
+over 6x the time, `HANG` for a file the cap ended that has no marker. A hang is not a cap to raise: when run.sh ends a file at its cap it prints `HELD:` lines, the git lock files
+and the processes it finds under that file's scratch dir, to name what held it. The markers of #1297 come from isolated runs; the PRD review's full-suite run is the check against a full run.
+
 copilot's `headless-send` cell on winsma (#1073): the one red the five-adapter run above left that was not a timeout does not reproduce on `main` (`62d9257`, which carries the
 `proc_kill_tree` fix of #1071 and the cache-key fix of #1076). Five runs in the suite isolation, `HARNESS_MATRIX_TIMING=1`, each with the cell's step-by-step diagnostics in
 place (they never fired, and were removed again): the cell alone (`HARNESS_MATRIX_CLIS=copilot HARNESS_MATRIX_ROWS='^headless-send$'`, 26 s, ok); the `headless-*` rows of codex,

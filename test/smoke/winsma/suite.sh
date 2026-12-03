@@ -65,6 +65,8 @@ say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
 powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
 # What a reader needs: every red assertion with its file, then the summary run.sh ends with.
 awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+# #1298: each file's time, always (not only under HX_VERBOSE): `scripts/windows-caps.sh <this log>` compares them with the caps.
+{ echo "######## per-file time (scripts/windows-caps.sh reads these lines)"; tr -d '\r' < "$HX_DIR/suite.out" | grep '^TIME: '; echo "######## end of per-file time"; }
 [[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
 sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
 if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
