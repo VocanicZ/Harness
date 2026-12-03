@@ -1,0 +1,791 @@
+[08:51:13] run: #1297 on winsma, mode suite: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_hermetic_engine_1.sh test_hermetic_engine_4.sh test_hermetic_state.sh test_lane_git.sh test_fleet_migrate.sh test_windows_update.sh test_bench_replay.py test_bench_fixture.sh test_bench_harness.py test_signal_defaults.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools and pytest are the only things pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# pytest: the replay bench builds and the offline self-test runs a synthetic upstream's tests with the interpreter in BENCH_REPLAY_PYTHON, which is this venv's
+# (#1297: without it every pytest run wrote no results and test_bench_replay.py / test_bench_fixture.sh saw "0 added, 0 regression"). The Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check pytest >/dev/null 2>&1 || say "WARN pytest not installed: test_bench_replay.py and test_bench_fixture.sh cannot run the replay tests"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[08:51:21] lock: hx-lock taken by #1297 (hzhn-harness-i1297)
+[08:51:35] guard: before recorded
+[08:52:06] credentials: before scan recorded
+[08:52:06] exec: export HX_BRANCH=issue/1297 HX_VERBOSE=1 HX_TESTS="test_hermetic_engine_1.sh test_hermetic_engine_4.sh test_hermetic_state.sh test_lane_git.sh test_fleet_migrate.sh test_windows_update.sh test_bench_replay.py test_bench_fixture.sh test_bench_harness.py test_signal_defaults.sh"
+# suite.sh — the full test suite, test/run.sh, on a real Windows host (#492, PRD #475 Solution 6).
+# NOT run by test/run.sh: it is the script `winsma.sh run <issue> suite "$(cat suite.sh)"` sends to the host, where it runs in
+# Git Bash inside C:\hx-<issue>\ (cwd = $HX_DIR) in the `suite` isolation: HARNESS_HOME, HARNESS_BIN_DIR, HARNESS_USER_SKILLS,
+# CLAUDE_CONFIG_DIR, TMPDIR, npm_config_cache AND HOME / USERPROFILE (= $HX_DIR\home) all live under the run folder, so no
+# install or uninstall test can reach C:\Users\pc. See docs/windows-smoke.md. Environment (set by the caller, all optional):
+#   HX_BRANCH            the branch under test (default issue/493); it must be pushed, the host clones it
+#   HX_TESTS             space-separated test files in test/ to run instead of the whole suite (#493: the headless twins)
+#   HARNESS_TEST_TIMEOUT per-test wall-clock cap in seconds, handed to run.sh (default 600)
+#   HX_VERBOSE           1 = also print the whole of run.sh's output (every assertion line, the tail of a TIMEOUT), prefixed `| `: how a lane reads
+#                        why a red file is red when the FAIL lines alone do not say (#605)
+#   HX_STRICT            1 = exit with run.sh's own status (default: exit 0 once run.sh has COMPLETED, so the guard, the
+#                        scan and the cleanup of `winsma.sh run` still count; the red files are in the log's summary)
+# Prints `== run.sh: N/M test files passed ==` and one `FAILED: <file>` per red test file, then `SUITE-RESULT <n> failed`.
+# Compare those lines with the same commit on Linux (`bash test/run.sh`): the failures Linux does not have are the Windows ones.
+set -u
+say(){ echo "[$(date -u +%H:%M:%S)] $*"; }
+BRANCH="${HX_BRANCH:-issue/493}"
+say "== host: $(uname -srm) | bash $BASH_VERSION | HOME=$HOME | USERPROFILE=${USERPROFILE:-} | TMPDIR=${TMPDIR:-}"
+case "$(uname -s)" in MINGW*|MSYS*) ;; *) say "FAIL not Git Bash (uname -s must start with MINGW or MSYS)"; exit 1;; esac
+# The run folder must hold HOME: a suite that can reach the real home is the one thing this stage must never be.
+case "$(cygpath -u "${HOME:-/nonexistent}")" in "$(cygpath -u "$HX_DIR")"/*) ;; *) say "FAIL HOME ($HOME) is not under $HX_DIR: not the suite isolation"; exit 1;; esac
+export TMPDIR="$(cygpath -u "$TMPDIR")"
+say "== clone $BRANCH"
+git clone -q --branch "$BRANCH" https://github.com/VocanicZ/Harness.git src || { say "FAIL clone failed"; exit 1; }
+say "src at $(git -C src rev-parse --short HEAD)"
+# python3 is the Microsoft Store stub on winsma, and the `python` on PATH is another user's: a venv under the run folder,
+# with python.exe also named python3.exe, first on PATH (setuptools and pytest are the only things pip-installed; the rest of the suite needs only the standard library).
+say "== venv"
+python -m venv "$(cygpath -w "$HX_DIR/venv")" || { say "FAIL python -m venv failed"; exit 1; }
+VB="$HX_DIR/venv/Scripts"; cp "$VB/python.exe" "$VB/python3.exe" || { say "FAIL no venv python.exe"; exit 1; }
+export PATH="$(cygpath -u "$VB"):$PATH"
+# bench/grade.py builds the fixture with `pip install --no-build-isolation --no-index`, which needs setuptools in the interpreter
+# itself; a venv made by Python 3.12+ has none, and the grader then silently falls back to PYTHONPATH (#609). The one package
+# the suite installs: the Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check setuptools >/dev/null 2>&1 || say "WARN setuptools not installed: test_bench_fixture.sh builds by PYTHONPATH"
+# pytest: the replay bench builds and the offline self-test runs a synthetic upstream's tests with the interpreter in BENCH_REPLAY_PYTHON, which is this venv's
+# (#1297: without it every pytest run wrote no results and test_bench_replay.py / test_bench_fixture.sh saw "0 added, 0 regression"). The Linux hosts have it system-wide.
+python -m pip install --quiet --disable-pip-version-check pytest >/dev/null 2>&1 || say "WARN pytest not installed: test_bench_replay.py and test_bench_fixture.sh cannot run the replay tests"
+# jq: the tests' fake `gh` run gh's own `-q` filters through it (gauntlet, security_audit, handoff, headless usage), and winsma
+# has none (#686). The release's own sha256 pins the download; a failure is a WARN, the tests that need jq then say so.
+JQ_VER=1.8.1; JQ_SHA=23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334
+mkdir -p "$HX_DIR/jqbin"
+if curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 -o "$HX_DIR/jqbin/jq.exe" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VER/jq-windows-amd64.exe" \
+   && [[ "$(sha256sum "$HX_DIR/jqbin/jq.exe" | cut -d' ' -f1)" == "$JQ_SHA" ]]; then
+  export PATH="$(cygpath -u "$HX_DIR/jqbin"):$PATH"; say "jq = $(command -v jq): $(jq --version 2>&1)"
+else rm -f "$HX_DIR/jqbin/jq.exe"; say "WARN jq $JQ_VER not downloaded: the tests that run a gh -q filter through jq fail"; fi
+# What the engine's python3 shim does (install.sh, #406): Python in UTF-8 mode, or stdio and open() are cp1252 and every
+# test that prints or reads a non-ASCII character fails for that alone. This venv python is not the shim, so say it here.
+export PYTHONUTF8=1
+# …and its LF stdio (#609): a native Windows Python writes "\n" as CRLF, which every fake `gh` written in Python, every
+# `$(python3 …)` and every rendered prompt would carry. The shim puts the pylf sitecustomize on PYTHONPATH; so does this stage.
+( HARNESS_INSTALL_NOMAIN=1 source src/install.sh && python_lf_dir "$HX_DIR/pylf" ) || { say "FAIL no pylf sitecustomize"; exit 1; }
+export PYTHONPATH="$(cygpath -w "$HX_DIR/pylf")"
+say "python3 = $(command -v python3): $(python3 --version 2>&1)"
+# The suite makes real git commits and its fixtures need an identity: env vars, never a config file.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-hx-suite}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-hx-suite@example.invalid}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export HARNESS_TEST_TIMEOUT="${HARNESS_TEST_TIMEOUT:-600}"
+say "######## test/run.sh (per-test cap ${HARNESS_TEST_TIMEOUT}s)"
+start=$SECONDS
+( cd src && bash test/run.sh ${HX_TESTS:-} ) </dev/null > "$HX_DIR/suite.out" 2>&1; rc=$?
+say "run.sh finished rc=$rc after $(( SECONDS - start ))s"
+# Tests leak processes that hold this ssh session's stdout open (see src/test/smoke/winsma/reap.ps1): without this the run
+# never returns to the claude host. Only processes under this run's folder that are not ours are ended.
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HX_DIR/src/test/smoke/winsma/reap.ps1")" -Me "$(cat /proc/$$/winpid)" -Issue "$HX_ISSUE" 2>&1 | tr -d '\r' | sed 's/^/  reap: /'
+# What a reader needs: every red assertion with its file, then the summary run.sh ends with.
+awk '/^== test_.*\.(sh|py) ==$/ { f=$2 } /^  FAIL:|^FAIL:|Traceback|^TIMEOUT:/ { print "  [" f "] " $0 }' "$HX_DIR/suite.out"
+[[ "${HX_VERBOSE:-0}" == 1 ]] && { echo "######## full run.sh output"; tr -d '\r' < "$HX_DIR/suite.out" | sed 's/^/| /'; echo "######## end of run.sh output"; }
+sed -n '/^== run.sh: /,$p' "$HX_DIR/suite.out"
+if ! grep -q '^== run.sh: ' "$HX_DIR/suite.out"; then say "FAIL run.sh did not complete (no summary line); last output:"; tail -n 25 "$HX_DIR/suite.out"; exit 1; fi
+n="$(grep -c '^FAILED: ' "$HX_DIR/suite.out")"
+echo "SUITE-RESULT $n failed"
+[[ "${HX_STRICT:-0}" == 1 ]] && exit "$rc"
+exit 0
+[08:52:08] == host: MINGW64_NT-10.0-19045 3.6.10-5a1665c8.x86_64 x86_64 | bash 5.3.15(2)-release | HOME=C:/hx-1297/home | USERPROFILE=C:\hx-1297\home | TMPDIR=C:/hx-1297/tmp
+[08:52:09] == clone issue/1297
+[08:52:44] src at a1aabae
+[08:52:45] == venv
+[08:53:47] jq = /c/hx-1297/jqbin/jq: jq-1.8.1
+[08:53:49] python3 = /c/hx-1297/venv/Scripts/python3: Python 3.13.5
+[08:53:49] ######## test/run.sh (per-test cap 600s)
+[10:17:47] run.sh finished rc=1 after 5038s
+  [test_bench_fixture.sh]   FAIL: replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported) — expected success from: python3 /c/hx-1297/src/test/test_bench_replay.py
+######## full run.sh output
+| == test_hermetic_engine_1.sh ==
+| -- slice 1 of 4: test_engine_roll.sh test_roll_down_fleet.sh test_supervise.sh test_update_release.sh
+|   ok: test_engine_roll.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_engine_roll.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_engine_roll.sh: never queries github.com (the releases API)
+|   ok: test_engine_roll.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_engine_roll.sh: writes no systemd unit under the inherited HOME
+|   ok: test_engine_roll.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_roll_down_fleet.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_roll_down_fleet.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_roll_down_fleet.sh: never queries github.com (the releases API)
+|   ok: test_roll_down_fleet.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_roll_down_fleet.sh: writes no systemd unit under the inherited HOME
+|   ok: test_roll_down_fleet.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_supervise.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_supervise.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_supervise.sh: never queries github.com (the releases API)
+|   ok: test_supervise.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_supervise.sh: writes no systemd unit under the inherited HOME
+|   ok: test_supervise.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_update_release.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_update_release.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_update_release.sh: never queries github.com (the releases API)
+|   ok: test_update_release.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_update_release.sh: writes no systemd unit under the inherited HOME
+|   ok: test_update_release.sh: links no skills into the inherited HOME's CLI dirs
+| ── 24/24 passed
+| TIME: test_hermetic_engine_1.sh 497s rc=0
+| == test_hermetic_engine_4.sh ==
+| -- slice 4 of 4: test_release_readme.sh test_static_hermetic_lints.sh test_update_prerelease.sh test_windows_update.sh
+|   ok: test_release_readme.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_release_readme.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_release_readme.sh: never queries github.com (the releases API)
+|   ok: test_release_readme.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_release_readme.sh: writes no systemd unit under the inherited HOME
+|   ok: test_release_readme.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_static_hermetic_lints.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_static_hermetic_lints.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_static_hermetic_lints.sh: never queries github.com (the releases API)
+|   ok: test_static_hermetic_lints.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_static_hermetic_lints.sh: writes no systemd unit under the inherited HOME
+|   ok: test_static_hermetic_lints.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_update_prerelease.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_update_prerelease.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_update_prerelease.sh: never queries github.com (the releases API)
+|   ok: test_update_prerelease.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_update_prerelease.sh: writes no systemd unit under the inherited HOME
+|   ok: test_update_prerelease.sh: links no skills into the inherited HOME's CLI dirs
+|   ok: test_windows_update.sh passes on a host whose ~/.harness/engine is a release symlink
+|   ok: test_windows_update.sh: the host's ~/.harness is left exactly as it was
+|   ok: test_windows_update.sh: never queries github.com (the releases API)
+|   ok: test_windows_update.sh: never calls systemctl / loginctl off PATH (the user service manager)
+|   ok: test_windows_update.sh: writes no systemd unit under the inherited HOME
+|   ok: test_windows_update.sh: links no skills into the inherited HOME's CLI dirs
+| ── 24/24 passed
+| TIME: test_hermetic_engine_4.sh 714s rc=0
+| == test_hermetic_state.sh ==
+|   ok: test_init.sh: live config not overwritten
+|   ok: test_init.sh: no worktrees in live state dir
+|   ok: test_init.sh: no checkouts in live state dir
+|   ok: test_bug_flow.sh: live config not overwritten
+|   ok: test_bug_flow.sh: no worktrees in live state dir
+|   ok: test_bug_flow.sh: no checkouts in live state dir
+|   ok: test_drive.sh: live config not overwritten
+|   ok: test_drive.sh: no worktrees in live state dir
+|   ok: test_drive.sh: no checkouts in live state dir
+|   ok: test_prefix_guard.sh: no registry entries in live host root
+|   ok: test_prefix_guard.sh: no snapshots in live host root
+|   ok: test_poller.sh: no registry entries in live host root
+|   ok: test_poller.sh: no snapshots in live host root
+|   ok: test_priority.sh: no registry entries in live host root
+|   ok: test_priority.sh: no snapshots in live host root
+|   ok: test_worker.sh: no registry entries in live host root
+|   ok: test_worker.sh: no snapshots in live host root
+| ── 17/17 passed
+| TIME: test_hermetic_state.sh 598s rc=0
+| == test_lane_git.sh ==
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+| == the commit gets the trailer ==
+|   ok: wrapper exists and is executable
+|   ok: git commit -m: the message ends with the Harness trailer
+|   ok: …the subject is untouched
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -C <dir> commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: git -c k=v commit: trailer
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: -c, -C and a flag option before commit: trailer
+|   ok: git commit --allow-empty: trailer
+| == no duplicate ==
+|   ok: repeated --amend: the trailer once
+|   ok: a message that already ends with the trailer: once
+| == beside the Claude trailer ==
+|   ok: both trailers on the commit
+|   ok: amend over both trailers: Harness once
+|   ok: …Claude once
+| == opt-out and override ==
+|   ok: HARNESS_COAUTHOR= (empty): no trailer
+|   ok: …the message is exactly what was given
+|   ok: HARNESS_COAUTHOR=<trailer>: that trailer
+| == everything else passes through byte for byte ==
+|   ok: git status -s
+|   ok: git log --oneline
+|   ok: git diff
+|   ok: git rev-parse HEAD
+|   ok: git -C /c/hx-1297/tmp/tmp.qnppELz8RF/test_lane_git.sh/tmp/tmp.GStEwScsFZ/r status --porcelain
+|   ok: git --version
+|   ok: git commit-tree: no trailer added
+|   ok: git commit --dry-run: no commit made
+| == a missing real git ==
+|   ok: no real git on PATH: 127
+| == two lane-bin copies on PATH do not loop (#1179) ==
+|   ok: two copies: git --version finishes
+|   ok: …and prints the version
+|  M a
+|   ok: two copies: git status finishes
+| warning: in the working copy of 'a', LF will be replaced by CRLF the next time Git touches it
+|   ok: two copies: git commit finishes
+|   ok: …and the commit carries the Harness trailer once
+|   ok: a symlink to the lane-bin dir ahead of the real git: no loop
+|   ok: …the symlink first, the dir second: no loop
+|   ok: only lane-bin dirs on PATH: git: command not found, 127
+|   ok: a lane-bin dir and its symlink only: 127
+| == the lane environment ==
+|   ok: with .gitmodules: lane-bin first on the lane PATH
+|   ok: with .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: without .gitmodules: lane-bin first on the lane PATH
+|   ok: without .gitmodules: HARNESS_COAUTHOR is the Harness trailer
+|   ok: an empty HARNESS_COAUTHOR reaches the lane as empty
+|   ok: .harness/config HARNESS_COAUTHOR= turns it off
+|   ok: unset: the default trailer
+| == a wrapper in front of lane-bin does not loop (#1177) ==
+|   ok: real_git is an executable git
+|   ok: real_git is not a scripts/lane-bin/git, lane-bin first on PATH
+|   ok: real_git: its dir is no scripts/lane-bin
+|   ok: wrapper -> real_git -> git --version finishes (not 124)
+|   ok: …and prints the version
+|   ok: (control) command -v git behind a wrapper loops: timeout 124
+| == gh in a repo without .gitmodules is unchanged ==
+|   ok: gh pr merge reaches the real gh, no guard run
+| ── 47/47 passed
+| TIME: test_lane_git.sh 40s rc=0
+| == test_fleet_migrate.sh ==
+|   ok: harness-dev: UNIT is harness
+|   ok: harness-dev: REPO is VocanicZ/Harness
+|   ok: harness-dev: POOL is 2
+|   ok: harness-dev: the HARNESS_CAP line is gone (CAP was 1, #469)
+|   ok: harness-dev: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/harness-dev/.harness/checkouts/Harness
+|   ok: harness-dev: that CHECKOUT exists
+|   ok: harness-dev: HARNESS_TOPOLOGY is gone from the config
+|   ok: harness-dev: session name stays hzhn-harness-i7
+|   ok: harness-dev: unit_slug is the repo
+|   ok: harness-dev: the old config is kept as config.bak-<date>
+|   ok: ImPrint: UNIT is imprint
+|   ok: ImPrint: REPO is VocanicZ/Imprinted
+|   ok: ImPrint: POOL is 2
+|   ok: ImPrint: the HARNESS_CAP line is gone (CAP was 2, #469)
+|   ok: ImPrint: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/ImPrint/.harness/checkouts/Imprinted
+|   ok: ImPrint: that CHECKOUT exists
+|   ok: ImPrint: HARNESS_TOPOLOGY is gone from the config
+|   ok: ImPrint: session name stays hzip-imprint-i7
+|   ok: ImPrint: unit_slug is the repo
+|   ok: ImPrint: the old config is kept as config.bak-<date>
+|   ok: ORGE: UNIT is orge
+|   ok: ORGE: REPO is RainBowCreation/ORGE
+|   ok: ORGE: POOL is 2
+|   ok: ORGE: the HARNESS_CAP line is gone (CAP was 2, #469)
+|   ok: ORGE: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/ORGE/.harness/checkouts/ORGE
+|   ok: ORGE: that CHECKOUT exists
+|   ok: ORGE: HARNESS_TOPOLOGY is gone from the config
+|   ok: ORGE: session name stays hzor-orge-i7
+|   ok: ORGE: unit_slug is the repo
+|   ok: ORGE: the old config is kept as config.bak-<date>
+|   ok: bangwa-client: UNIT is ui
+|   ok: bangwa-client: REPO is RainBowCreation/bangwa-client
+|   ok: bangwa-client: POOL is 3
+|   ok: bangwa-client: the HARNESS_CAP line is gone (CAP was 3, #469)
+|   ok: bangwa-client: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/bangwa-client/.harness/checkouts/bangwa-client
+|   ok: bangwa-client: that CHECKOUT exists
+|   ok: bangwa-client: HARNESS_TOPOLOGY is gone from the config
+|   ok: bangwa-client: session name stays bw-ui-i7
+|   ok: bangwa-client: unit_slug is the repo
+|   ok: bangwa-client: the old config is kept as config.bak-<date>
+|   ok: hardcore-gacha-2: UNIT is neuro
+|   ok: hardcore-gacha-2: REPO is VocanicZ/hardcore-gacha-2
+|   ok: hardcore-gacha-2: POOL is 2
+|   ok: hardcore-gacha-2: the HARNESS_CAP line is gone (CAP was 2, #469)
+|   ok: hardcore-gacha-2: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/hardcore-gacha-2/.harness/checkouts/hardcore-gacha-2
+|   ok: hardcore-gacha-2: that CHECKOUT exists
+|   ok: hardcore-gacha-2: HARNESS_TOPOLOGY is gone from the config
+|   ok: hardcore-gacha-2: session name stays hzg2-neuro-i7
+|   ok: hardcore-gacha-2: unit_slug is the repo
+|   ok: hardcore-gacha-2: the old config is kept as config.bak-<date>
+|   ok: swarm: UNIT is swarm
+|   ok: swarm: REPO is VocanicZ/swarm
+|   ok: swarm: POOL is 2
+|   ok: swarm: the HARNESS_CAP line is gone (CAP was 2, #469)
+|   ok: swarm: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/swarm/.harness/checkouts/swarm
+|   ok: swarm: that CHECKOUT exists
+|   ok: swarm: HARNESS_TOPOLOGY is gone from the config
+|   ok: swarm: session name stays hzsw-swarm-i7
+|   ok: swarm: unit_slug is the repo
+|   ok: swarm: the old config is kept as config.bak-<date>
+|   ok: bangwa: UNIT is main
+|   ok: bangwa: REPO is RainBowCreation/bangwa
+|   ok: bangwa: POOL is 4
+|   ok: bangwa: the HARNESS_CAP line is gone (CAP was 4, #469)
+|   ok: bangwa: CHECKOUT is /c/hx-1297/tmp/tmp.qnppELz8RF/test_fleet_migrate.sh/tmp/tmp.iQrFJcqL7z/bangwa
+|   ok: bangwa: that CHECKOUT exists
+|   ok: bangwa: HARNESS_TOPOLOGY is gone from the config
+|   ok: bangwa: session name stays hzbw-main-i7
+|   ok: bangwa: unit_slug is the repo
+|   ok: bangwa: the old config is kept as config.bak-<date>
+|   ok: inline comments on edited lines survive
+|   ok: the account pin line survives
+|   ok: plain-form quoted values survive
+|   ok: a plain-form config gets plain-form keys
+|   ok: a := config gets := keys
+|   ok: ImPrint: the target's repo REPLACES the config's (still one HARNESS_REPO line)
+|   ok: ImPrint: the renamed repo is the target's
+|   ok: the backup is the config as it was
+|   ok: ...CAP line included
+|   ok: an inline comment next to the dropped CAP line does not eat the POOL line
+|   ok: rtdd's row is in targets.tsv.migrated
+|   ok: rtdd's row is out of targets.tsv
+|   ok: harness's row stays in targets.tsv
+|   ok: a one-row fleet writes no targets.tsv.migrated
+|   ok: a fleet_migrated event for harness-dev
+|   ok: ...naming the dropped unit
+|   ok: one fleet_migrated event per fleet
+|   ok: a second run leaves every config, backup and targets file byte-identical
+|   ok: ...and logs no second event
+|   ok: ...and takes no second backup
+|   ok: #467-migrated: HARNESS_CAP is gone
+|   ok: #467-migrated: POOL is kept
+|   ok: #467-migrated: the unit is kept
+|   ok: #467-migrated: the sess prefix line survives
+|   ok: #467-migrated: the old config is backed up with its CAP line
+|   ok: #467-migrated (plain form): HARNESS_CAP is gone
+|   ok: ...and only that line went
+|   ok: #467-migrated (plain form): POOL is kept
+|   ok: un-migrated config: no HARNESS_CAP after ONE pass
+|   ok: ...POOL is the table's max
+|   ok: running it twice changes nothing (configs and backups byte-identical)
+|   ok: ...and logs no second event
+|   ok: ...and takes no second backup
+|   ok: a one-repo config with no CAP line is untouched
+|   ok: ...and reports nothing to do
+|   ok: no POOL line: POOL is written as max(default 3, CAP 5)
+|   ok: a multi config with no targets.tsv still migrates
+|   ok: ...to unit main
+|   ok: ...and the clone that exists on disk
+|   ok: the row whose repo matches HARNESS_REPO is kept, not the first
+|   ok: #554: a dotted unit id is written tmux-safe (next_js)
+|   ok: #554: ...and the session name has no dot
+|   ok: no clone named after the repo: the one whose origin is the repo
+|   ok: update: fleet A (multi) is migrated
+|   ok: update: fleet B (plain KEY=val) is migrated
+|   ok: update: fleet A POOL is max(1,3)
+|   ok: update: fleet B POOL is max(2,1)
+|   ok: update: A's old worker + priority pids are dead
+|   ok: update: B's old worker + priority pids are dead
+|   ok: update: the bystander process is untouched
+|   ok: update: an already-migrated fleet's workers on an older release are killed (#537)
+|   ok: update: ...and relaunched, without --recover
+|   ok: update: ...onto new pids that are running
+|   ok: update: ...started from the current engine
+|   ok: update: an already-migrated fleet's workers on the current engine are left running
+|   ok: update: ...and not restarted
+|   ok: update: ...no harness start for it
+|   ok: update: harness start ran for exactly the fleets with a worker to roll (A, B, D and the unregistered current folder's C — not G, already current)
+|   ok: update: ...for fleet A, without --recover
+|   ok: update: ...for fleet B, without --recover
+|   ok: update: the start inherits no other fleet's environment
+|   ok: update: A's workers are running again (3 workers + priority)
+|   ok: update: A relaunched POOL=3 workers
+|   ok: update: B's workers are running again
+|   ok: update: A's pids are new ones
+|   ok: update: the unregistered current-folder fleet is migrated too
+|   ok: update: ...and rolled, since it had worker pid files
+|   ok: update: ...onto new pids
+|   ok: update: a migrated fleet's kept HARNESS_CAP line is dropped
+|   ok: update: ...and its POOL is kept
+|   ok: update: ...its old-release workers are killed (#537)
+|   ok: update: ...and relaunched without --recover
+|   ok: update: ...by exactly one harness start (the other registered fleets are current)
+|   ok: update: ...the new workers run
+|   ok: update: ...the old config is backed up
+|   ok: update: a CAP-line fleet on the current engine: the line is dropped
+|   ok: update: ...its workers are left running
+|   ok: update: ...and no harness start for it
+|   ok: update: a stopped, unregistered fleet is migrated
+|   ok: update: ...and not started
+|   ok: update twice: no second start
+|   ok: update twice: the workers are the same processes
+|   ok: update twice: ...an already-migrated (rc 10) fleet's rolled workers too (#537)
+|   ok: update twice: ...an rc 11 fleet's
+|   ok: update twice: ...and the fleets that were current all along
+|   ok: update twice: nothing was killed
+|   ok: paused fleet: migrated
+|   ok: paused fleet: old workers stopped
+|   ok: paused fleet: relaunched with the pause kept
+|   ok: paused fleet: the pause flag is still there
+|   ok: start: migrated its own fleet's config (UNIT)
+|   ok: start: ...and POOL = max(1,2)
+|   ok: start: ...and stopped the old workers
+|   ok: start: HARNESS_TOPOLOGY gone
+|   ok: start: HARNESS_CAP gone (#469)
+|   ok: start: a config's HARNESS_CAP is ignored with the warning printed exactly once
+|   ok: start: HARNESS_CAP=5 in the environment: one warning
+|   ok: start: no HARNESS_CAP anywhere: no warning
+|   ok: start: a config's HARNESS_CAP the migration did not run on: one warning
+|   ok: start #566: the leftover HARNESS_CAP line is gone
+|   ok: start #566: ...the old-engine workers and priority lane are stopped
+|   ok: start #566: ...with the fleet's lane session still up
+|   ok: start #566: workers already on this engine are left running
+|   ok: start #566: ...and keep their pids
+|   ok: start #566: a config with no CAP line (rc 10) also stops its old-engine workers
+|   ok: start #566: a priority lane holding a bug claim is left for a later pass
+|   ok: start #566: ...its claim-free sibling worker is stopped
+|   ok: migrate --no-start #566: an rc-10 fleet's old-engine workers are stopped, none relaunched
+|   ok: migrate --no-start #566: ...and no harness start is run for it
+|   ok: start.sh migrates BEFORE it sources lib.sh (line 22 < 27)
+|   ok: update.sh runs fleet-migrate.sh --all
+|   ok: the roll never runs stop.sh or harness stop (it would kill every fleet's sessions)
+| ── 182/182 passed
+| TIME: test_fleet_migrate.sh 515s rc=0
+| == test_windows_update.sh ==
+| === the supervise and web tasks follow the engine across the flip ===
+|   ok: both tasks are registered before the update
+|   ok: the supervise launcher runs the engine through its link
+|   ok: update exits 0
+|   ok: engine flipped to v0.2.0
+|   ok: the supervise task is re-registered after the flip
+|   ok: the web task is re-registered after the flip
+|   ok: both launchers still run the engine through its link
+|   ok: no task has a boot trigger
+|   ok: they start at logon
+|   ok: systemctl was never called
+| === a task an older install pinned to one release's path is re-pointed at the engine link by the next update ===
+|   ok: (setup) the supervise launcher is pinned to the release
+|   ok: the supervise launcher follows the engine link after the update
+|   ok: … and so does the web launcher
+|   ok: a launcher pinned to ANOTHER home's release is left alone
+| === rollback and forward again, on Windows ===
+|   ok: --rollback exits 0
+|   ok: --rollback returns engine to v0.1.0 (a real link)
+|   ok: names from and to
+|   ok: v0.2.0 is kept
+|   ok: the tasks still follow the engine after the rollback
+|   ok: a release that has Windows support gets no warning
+|   ok: a second --rollback exits 0
+|   ok: a second --rollback goes forward again
+|   ok: no flip link is left over
+| === rolling back onto a release that predates Windows support says how to come forward ===
+|   ok: the rollback itself works
+|   ok: it warns that v0.1.0 predates native Windows support
+|   ok: … and names the command that goes forward
+|   ok: Linux never prints it
+| === a handoff to an older release names the Python interpreter, so its (older) shim probe cannot loop ===
+|   ok: rolling back hands the older release HARNESS_PYTHON (what python_probe finds)
+| === prune keeps the current release and the previous 2 ===
+|   ok: five releases installed in turn leave exactly three
+|   ok: engine is on the newest
+|   ok: rolling back one lands on the previous
+|   ok: a rollback prunes nothing
+| === a git-checkout engine is migrated; update.sh must not be an open file of the checkout it moves ===
+|   ok: the update exits 0
+|   ok: engine is now a link to the release
+|   ok: the checkout was moved aside as a release, uncommitted edit and all
+|   ok: it counts as a release for --rollback
+|   ok: the update says it migrated
+|   ok: the copy of update.sh it ran from is gone
+|   ok: the release's own update.sh survives the hand-off
+|   ok: the POSIX branch is not used on a Windows host (update.sh run in place from the git checkout it migrates): the engine takes its Windows branch here
+| === the Windows rule itself, so the test above can fail: a directory with an open file does not move ===
+| mv: cannot move '/c/hx-1297/tmp/tmp.qnppELz8RF/test_windows_update.sh/tmp/tmp.IRiIc9SSl2/d1' to '/c/hx-1297/tmp/tmp.qnppELz8RF/test_windows_update.sh/tmp/tmp.IRiIc9SSl2/d2': Permission denied
+|   ok: the fake mv refuses a directory with an open file
+|   ok: … and moves it once the file is closed
+| === re-running the installer over an install is idempotent ===
+|   ok: the second install exits 0
+|   ok: … and changes nothing: same engine link, same releases, same bin dir, nothing recorded twice
+|   ok: engine is still the pinned release
+|   ok: HARNESS_REF=<tag> pins the install to that release on Windows
+| === the python3 shim never points at itself (HARNESS_HOME spelled differently from PATH, as C:/x vs /c/x) ===
+|   ok: the shim runs Python (it did not recurse into itself)
+|   ok: … and is not a loop waiting on a timeout
+|   ok: its baked interpreter is not the shim
+| === bin/harness takes the engine link when HARNESS_HOME is spelled C:/x and ENGINE_DIR is /c/x ===
+|   ok: the POSIX branch is not used on a Windows host (C:-spelled fakes of realpath/cygpath (a real Windows host has the real spellings)): the engine takes its Windows branch here
+| === a git-checkout engine migrates when bin/harness hands update.sh a C:/ ENGINE_DIR and HOME-derived paths are /c/ ===
+|   ok: the POSIX branch is not used on a Windows host (C:-spelled fakes of realpath/cygpath): the engine takes its Windows branch here
+| === a v0.1.1 git checkout: its own update.sh only pulls (#1116); it says to run harness update again, and that one migrates ===
+|   ok: the POSIX branch is not used on a Windows host (a fake realpath standing in for Windows' spellings): the engine takes its Windows branch here
+| === harness doctor: the installed, rolled-back and broken engine states ===
+|   ok: installed: no problem
+|   ok: installed: names the engine release
+|   ok: installed: the harness on PATH is a link
+|   ok: installed: the task follows the engine link
+|   ok: installed: not reported as rolled back
+|   ok: rolled back: no problem
+|   ok: rolled back: says v0.2.0 is kept and how to go forward
+|   ok: … naming the command
+|   ok: dangling engine link: one problem
+|   ok: … DANGLING, with the fix
+|   ok: an engine that is a plain folder (a copy) is a problem
+|   ok: … naming Developer Mode
+|   ok: a leftover engine.flip link is named, with rm
+|   ok: a launcher pinned to one release is a problem
+|   ok: … naming the re-install
+|   ok: Linux: silent
+| ── 68/68 passed
+| TIME: test_windows_update.sh 453s rc=0
+| == test_bench_replay.py ==
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+| ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+| ok   test_a_pytest_that_wrote_no_results_is_an_error_when_building_not_an_empty_grade
+| ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': ['M01:tiny.tests.test_shapes.test_area', 'M01:tiny.tests.test_shapes.test_area_zero', 'M02:tiny.tests.test_core.test_clamp_inside', 'M02:tiny.tests.test_core.test_clamp_inverted_bounds', 'M02:tiny.tests.test_core.test_clamp_swapped', 'M03:tiny.tests.test_core.test_double_already_works'], 'regression': [], 'dropped': {}})
+| ok   test_classify_tells_behaviour_changes_from_docs_only
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+| ok   test_hidden_takes_the_documented_form_hidden_list_out
+| ok   test_rmtree_removes_a_read_only_tree
+| ok   test_split_ids_is_the_whole_rule
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| replay selftest: ok (6 added, 0 regression hidden tests, tiny)
+| ok   test_the_reference_passes_everything_and_the_base_fails_every_added_test
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+| ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+| TIME: test_bench_replay.py 63s rc=1
+| == test_bench_fixture.sh ==
+| === the fixture ships its four parts ===
+|   ok: brief.md
+|   ok: hidden tests
+|   ok: bench/grade.py
+|   ok: reference solution
+| === the reference solution scores 100% ===
+|   ok: grader exits 0
+|   ok: fragment is {passed, failed, total, details, fuzz}
+|   ok: reference: the fuzz ran its cases and found 0 divergences against itself
+|   ok: hidden tests exist (total > 0)
+|   ok: reference: nothing failed
+|   ok: reference: passed == total
+|   ok: reference is built and installed with pip
+|   ok: details lists every test, all passed
+| === the reference also passes when it cannot be pip-installed (PYTHONPATH fallback) ===
+|   ok: no pyproject.toml → falls back to PYTHONPATH
+|   ok: fallback scores 100%
+| === an empty repo scores 0 and does not crash the grader ===
+|   ok: grader exits 0 on an empty repo
+|   ok: empty repo: 0 passed
+|   ok: empty repo: same total as the reference
+|   ok: empty repo: everything failed
+|   ok: a repo with only a README scores 0 too
+| === a broken solution lands strictly between (a hidden test can fail) ===
+|   ok: broken balance: some hidden test fails
+|   ok: broken balance: the rest still pass
+|   ok: passed + failed == total
+| === a broken solution diverges from the reference under the fuzz ===
+|   ok: broken balance: divergences counted, examples recorded
+| === --fuzz-only backfills an arm's results JSON and its grade.json ===
+|   ok: --fuzz-only exits 0
+|   ok: results JSON: fuzz_* replaced, the rest kept
+|   ok: logs/grade.json carries the fuzz fragment too
+|   ok: --arm-json without --fuzz-only → exit 2
+|   ok: --arm-json without a file → exit 2
+| === the grader copies: the graded checkout is left untouched ===
+|   ok: no file added, removed or changed in the graded repo
+| === grader argument checks ===
+|   ok: missing repo dir → exit 2
+|   ok: no argument → exit 2
+| === the brief gives no file layout, test or grading hints ===
+|   ok: brief does not mention hidden tests, the reference or grading
+|   ok: brief names no source/file layout
+|   ok: brief names no hidden test
+| === nothing hidden or reference is reachable from the brief or any run script ===
+|   ok: run.py, armlib.py and the arms never name a fixture's hidden tests, reference or shape file
+|   ok: recorded bench results (raw transcripts, logs) never touched the hidden tests or the reference
+|   ok: engine, skills, prompts, docs: no reference to the hidden tests or reference
+|   ok: reference solution does not embed the hidden tests
+|   ok: hidden tests do not sit in the reference tree
+| === the large fixture ships its parts (#592) ===
+|   ok: large: brief.md
+|   ok: large: change.md
+|   ok: large: shape.json
+|   ok: large: fixture.json
+|   ok: large: fuzz.py
+|   ok: large: hidden/run_hidden.py
+|   ok: large: hidden/support.py
+|   ok: large: reference/pyproject.toml
+|   ok: large: reference/tallybook/__init__.py
+|   ok: large: hidden tests of all 16 modules
+|   ok: large brief does not mention hidden tests, the reference or grading
+|   ok: large change request does not either
+|   ok: large brief names no source/file layout
+|   ok: the brief describes the original behaviour only: no lock date, no half-to-even
+|   ok: the change request carries all three changes
+|   ok: the reference does not embed the hidden tests
+| === the large reference scores 100% in both phases, a broken one does not, an empty repo scores 0 ===
+|   ok: large reference, post-change: nothing failed (on Windows: only the POSIX-signal tests)
+|   ok: large reference: about a thousand hidden tests
+|   ok: large reference is built and installed with pip
+|   ok: every one of the 16 modules is scored, all passed (bar the modules of the Windows-only failures)
+|   ok: large reference: the fuzz ran its cases and found 0 divergences against itself
+|   ok: large reference with TALLYBOOK_PHASE=pre: every pre-change test passes (on Windows: bar the POSIX-signal ones)
+|   ok: the post-change test set is not the pre-change one
+|   ok: the post-change reference fails some pre-change tests: the change request changes behaviour
+|   ok: large: an empty repo scores 0
+|   ok: large: an empty repo has the reference's total
+|   ok: large broken rounding: some hidden test fails
+|   ok: large broken rounding: the rest pass
+|   ok: large broken rounding: the fuzz sees it too
+| === the upstream-replay fixture (#1290): one real project, its next upstream changes, hidden tests that were checked ===
+|   ok: replay: the fixture ships its parts
+|   ok: replay: the committed fixture has the shape the issue states (real size, 30-40 pinned changes after June 2026, checked hidden tests, drops reported)
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| warning: --filter is ignored in local clones; use file:// instead.
+| ok   test_a_closed_pipe_is_quiet_and_a_good_select_still_prints
+| ok   test_a_failure_is_one_replay_line_and_a_status_never_a_traceback
+| ok   test_a_pytest_that_wrote_no_results_is_an_error_when_building_not_an_empty_grade
+| ok   test_archive_extracts_without_a_tar_binary_and_names_a_bad_rev
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_build_names_added_tests_per_issue_and_reports_the_drops - AssertionError({'added': ['M01:tiny.tests.test_shapes.test_area', 'M01:tiny.tests.test_shapes.test_area_zero', 'M02:tiny.tests.test_core.test_clamp_inside', 'M02:tiny.tests.test_core.test_clamp_inverted_bounds', 'M02:tiny.tests.test_core.test_clamp_swapped', 'M03:tiny.tests.test_core.test_double_already_works'], 'regression': [], 'dropped': {}})
+| ok   test_classify_tells_behaviour_changes_from_docs_only
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_grade_py_scores_the_replay_fixture_without_a_build_or_a_fuzz - AssertionError(None)
+| ok   test_hidden_takes_the_documented_form_hidden_list_out
+| ok   test_rmtree_removes_a_read_only_tree
+| ok   test_split_ids_is_the_whole_rule
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| replay selftest: ok (6 added, 0 regression hidden tests, tiny)
+| ok   test_the_reference_passes_everything_and_the_base_fails_every_added_test
+| replay: 3 issues, 2 test files, 6 added, 0 regression, 0 dropped
+| FAIL test_the_runner_speaks_the_list_and_run_protocol - AssertionError()
+| ok   test_withhold_takes_every_hidden_test_name_out_of_the_brief
+|   FAIL: replay: the offline self-test (synthetic upstream: reference 100%, base fails every added test, drops reported) — expected success from: python3 /c/hx-1297/src/test/test_bench_replay.py
+| ── 70/71 passed
+| TIME: test_bench_fixture.sh 1338s rc=1
+| == test_bench_harness.py ==
+|   ok: test_a_capped_run_stops_only_the_fleet_it_started
+|   ok: test_a_failed_front_door_still_stops_the_fleet_it_had_started
+|   ok: test_a_finished_run_stops_only_the_fleet_it_started
+|   ok: test_a_fleet_that_died_is_restarted_with_recover
+|   ok: test_a_front_door_init_listing_an_mcp_server_stops_the_arm_before_any_work
+|   ok: test_a_front_door_that_ends_on_its_own_is_not_counted_as_ended
+|   ok: test_a_front_door_that_never_ends_is_ended_once_every_prd_is_closed
+|   ok: test_a_front_door_that_stops_early_gets_the_scripted_reply
+|   ok: test_a_pidfile_pid_is_probed_the_engines_way_not_with_os_kill_on_native_windows
+|   ok: test_claude_config_and_front_restarts_read_the_stream_defensively
+|   ok: test_harness_3_delegates_to_the_harness_arm_with_three_workers_unless_told_otherwise
+|   ok: test_isolation_problems_name_any_plugin_and_mcp_servers_and_leave_builtins_and_skills_alone
+|   ok: test_no_fleet_after_five_replies_is_an_error_and_nothing_is_stopped
+|   ok: test_one_worker_is_the_default_and_harness_3_defaults_to_three
+|   ok: test_restarts_the_front_door_made_by_hand_are_counted_and_the_loaded_config_recorded
+|   ok: test_results_carry_issue_and_pr_counts_and_the_models_that_ran
+|   ok: test_results_record_the_effort_the_transcripts_show_and_the_provenance
+|   ok: test_session_prefix_is_per_run_and_the_env_scrub_units
+|   ok: test_the_arms_own_restart_and_the_front_doors_add_up_and_a_plain_start_adds_none
+|   ok: test_the_brief_goes_through_slash_harness_and_workers_pass_through
+|   ok: test_the_crash_test_ends_the_fleet_with_taskkill_on_native_windows_and_waits_for_it
+|   ok: test_the_crash_test_fires_while_the_front_door_is_still_in_its_first_turn
+|   ok: test_the_crash_test_kills_the_fleet_once_and_start_recover_brings_it_back
+|   ok: test_the_fake_harness_board_writes_are_atomic
+|   ok: test_the_front_door_and_the_fleet_run_on_an_isolated_config_with_only_the_engines_skills_and_no_plugins
+|   ok: test_the_headline_harness_arm_keeps_the_engines_defaults
+|   ok: test_the_isolated_config_is_recorded_on_the_host_account_and_settled_before_it_is_deleted
+|   ok: test_the_isolated_config_links_only_the_login_and_installs_the_engines_skills
+|   ok: test_the_matched_arm_records_a_real_skip_reason_when_the_guard_refuses
+|   ok: test_the_matched_arm_runs_every_role_on_opus_at_plains_effort
+|   ok: test_the_matched_arm_takes_model_and_effort_overrides
+|   ok: test_the_run_fleet_is_isolated_from_the_hosts
+|   ok: test_the_run_fleets_path_names_the_engine_directory_in_native_windows_spelling
+| ── all pass
+| TIME: test_bench_harness.py 443s rc=0
+| == test_signal_defaults.sh ==
+| == helper: DEFSIG restores INT, HUP, QUIT in what it starts ==
+|   ok: (precondition) the probe shell starts with HUP, INT and QUIT ignored
+|   ok: a child through DEFSIG has HUP, INT and QUIT at default
+|   ok: the POSIX branch is not used on a Windows host (SIGPIPE default disposition (MSYS cannot reset an inherited ignore)): the engine takes its Windows branch here
+|   ok: SIGINT is restorable for a child of an INT-ignoring shell here
+| == run.sh: each test starts with the default dispositions ==
+|   ok: a test run by run.sh can still trap SIGINT
+|   ok: …and does not lose it
+| == test_headless_attach.sh under ignored signals ==
+|   ok: it passes, rather than hanging until the timeout kills it (rc 124)
+|   ok: …with no FAIL line
+| == …and when the attach really cannot take SIGINT, it fails bounded ==
+|   ok: it reports FAIL (rc 1) instead of hanging
+|   ok: …naming the attach that did not exit
+|   ok: …and the attach it started is gone
+|   ok: …detaching within 120 s (took 17s)
+| ── 12/12 passed
+| TIME: test_signal_defaults.sh 366s rc=0
+| == run.sh: 8/10 test files passed ==
+| FAILED: test_bench_replay.py
+| FAILED: test_bench_fixture.sh
+######## end of run.sh output
+== run.sh: each test starts with the default dispositions ==
+  ok: a test run by run.sh can still trap SIGINT
+  ok: …and does not lose it
+== test_headless_attach.sh under ignored signals ==
+  ok: it passes, rather than hanging until the timeout kills it (rc 124)
+  ok: …with no FAIL line
+== …and when the attach really cannot take SIGINT, it fails bounded ==
+  ok: it reports FAIL (rc 1) instead of hanging
+  ok: …naming the attach that did not exit
+  ok: …and the attach it started is gone
+  ok: …detaching within 120 s (took 17s)
+── 12/12 passed
+TIME: test_signal_defaults.sh 366s rc=0
+== run.sh: 8/10 test files passed ==
+FAILED: test_bench_replay.py
+FAILED: test_bench_fixture.sh
+SUITE-RESULT 2 failed
+WS-EXIT 0
+guard: no change to the machine files, the Harness\* tasks or ~/.claude.json outside C:\hx-1297
+credentials: GH_TOKEN written nowhere new
+[10:19:20] cleanup: winsma clean (no hx-1297, lock released, no run task or process)
+[10:19:20] run: OK

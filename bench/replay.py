@@ -178,6 +178,8 @@ def run_pytest(py, tree, package, out_xml, targets=None, workers=4, timeout=3000
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=tree)
     p = subprocess.run(argv, cwd=tree, env=env, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT)   # a red suite is data, not an error: the XML says which
+    if os.environ.get("BENCH_REPLAY_DEBUG"):   # the pytest output of every run, for a host where a build gives an unexpected split (#1297)
+        sys.stderr.write("[replay debug] %s (rc %s) in %s\n%s\n" % (" ".join(argv), p.returncode, tree, p.stdout.decode("utf-8", "replace")[-3000:]))
     if strict and not os.path.isfile(out_xml):   # build only (a graded repo that breaks pytest is "did not run", not an error): no XML = pytest never ran (not installed in `py`, a bad option): an empty grade would pass as "nothing added" (#1297)
         raise RuntimeError("pytest wrote no results with %s (rc %s): %s" % (py, p.returncode, p.stdout.decode("utf-8", "replace").strip()[-400:]))
     return parse_junit(out_xml)
