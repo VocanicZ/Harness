@@ -1831,6 +1831,7 @@ def _cost_events():
         {"ts": "2026-12-01T03:00:01Z", "event": "merged", "prefix": "hzx", "kind": "impl", "issue": 2},
         L("c1", 3, "2026-12-01T00:00:00Z"), end("c1", "impl", 3),                                                # never merged
         end("o1", "orch", None, out=2000, cr=0, cc=0),                                                           # PRD 7's orch
+        end("t4", "bug-triage", 4, out=100, cr=0, cc=0), end("f4", "bug-fix", 4, out=900, cr=0, cc=0),         # a bug: the engine logs no merge
     ]
 
 
@@ -1849,6 +1850,13 @@ def test_cost_charges_sessions_to_their_merged_issue_and_spreads_orch():
     assert abs(d["orch"]["spread_over_finished_usd"] - orch) < 1e-4, d["orch"]
 
 
+def test_cost_reports_bug_issues_apart_since_bug_lanes_log_no_merge():
+    d = st.task_cost(_cost_events())
+    b = d["bug_issues"]
+    assert b["issues"] == 1 and b["sessions"] == 2, b
+    assert abs(b["per_issue_usd"]["sum"] - (_usd(inp=10, out=100) + _usd(inp=10, out=900))) < 1e-4, b
+
+
 def test_cost_token_kinds_sum_to_the_total():
     d = st.task_cost(_cost_events())
     assert abs(sum(d["usd_by_token_kind"].values()) - d["usd_total"]) < 1e-3, d
@@ -1857,7 +1865,7 @@ def test_cost_token_kinds_sum_to_the_total():
 
 def test_cost_counts_unfinished_and_relaunch_waste():
     d = st.task_cost(_cost_events())
-    assert d["unfinished"]["issues"] == 1, d["unfinished"]
+    assert d["unfinished"]["issues"] == 1, d["unfinished"]   # issue 3 only: the bug (issue 4) is not "unfinished"
     assert abs(d["unfinished"]["usd"] - _usd(inp=10, out=1000, cr=1_000_000, cc=10_000)) < 1e-4, d["unfinished"]
     w = d["relaunch_waste"]
     assert w["launched_after_merge"]["sessions"] == 1 and abs(w["launched_after_merge"]["usd"] - _usd(inp=10, cc=1000)) < 1e-4, w

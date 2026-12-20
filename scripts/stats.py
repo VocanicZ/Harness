@@ -1634,6 +1634,9 @@ def _explicit_log_error(path, kind="an events file"):
 # PRD, no issue) is spread evenly over the merged issues of its PRD. Also reports what never finished (issues with
 # spend and no merge) and two kinds of plain relaunch waste: an issue lane launched after its issue had merged, or
 # after its goal was already met. Prices are forecast.py's table (_usage_cost), as everywhere else in this file.
+# A bug lane (bug-triage / bug-fix) closes its issue through a PR, but the engine logs no `merged` event for it and
+# no goal_met, so the log alone cannot tell a fixed bug from an abandoned one: an issue with only bug sessions is
+# reported apart (`bug_issues`), never counted as unfinished.
 COST_PARTS = ("input", "output", "cache_read", "cache_create")
 
 
@@ -1688,8 +1691,10 @@ def task_cost(events):
                 o[0] += 1; o[1] += usd
             continue
         k = (pfx, e["issue"])
-        row = issues.setdefault(k, {"usd": 0.0, "sessions": 0, "prd": None, "tokens": {p: 0 for p in COST_PARTS}})
+        row = issues.setdefault(k, {"usd": 0.0, "sessions": 0, "prd": None, "tokens": {p: 0 for p in COST_PARTS},
+                                    "bug_only": True})
         row["usd"] += usd; row["sessions"] += 1
+        row["bug_only"] = row["bug_only"] and str(e.get("kind") or "").startswith("bug-")
         row["prd"] = row["prd"] if row["prd"] is not None else e.get("prd")
         for model_u in u.values():
             for p in COST_PARTS:
@@ -1709,7 +1714,9 @@ def task_cost(events):
         o = orch.get((k[0], r["prd"]))
         r["orch_usd"] = o[1] / per_prd[(k[0], r["prd"])] if o else 0.0
         spread += r["orch_usd"]
-    open_usd = sum(r["usd"] for k, r in issues.items() if k not in merged_at)
+    bugs = [r for k, r in issues.items() if k not in merged_at and r["bug_only"]]
+    open_rows = [r for k, r in issues.items() if k not in merged_at and not r["bug_only"]]
+    open_usd = sum(r["usd"] for r in open_rows)
     orch_usd = sum(o[1] for o in orch.values())
     fleets = {}
     for k, r in done.items():
@@ -1723,7 +1730,10 @@ def task_cost(events):
         "per_task_tokens": {p: _dist([r["tokens"][p] for r in done.values()]) for p in COST_PARTS},
         "per_task_sessions": _dist([r["sessions"] for r in done.values()]),
         "per_fleet_task_usd": {f: _dist(v) for f, v in sorted(fleets.items())},
-        "unfinished": {"issues": len(issues) - len(done), "usd": round(open_usd, 4)},
+        "unfinished": {"issues": len(open_rows), "usd": round(open_usd, 4)},
+        "bug_issues": {"issues": len(bugs), "sessions": sum(r["sessions"] for r in bugs),
+                       "per_issue_usd": _dist([r["usd"] for r in bugs]),
+                       "note": "bug lanes log no merge event: fixed and abandoned bugs are not told apart here"},
         "orch": {"usd": round(orch_usd, 4), "spread_over_finished_usd": round(spread, 4)},
         "relaunch_waste": {k: {"sessions": n, "usd": round(v, 4)} for k, (n, v) in waste.items()},
     }
@@ -1743,6 +1753,10 @@ def render_cost(d):
     for f, v in d["per_fleet_task_usd"].items():
         out.append(f"  fleet {f}: {v['n']} task(s), median {money(v['median'])}, sum {money(v['sum'])}")
     out.append(f"never finished: {d['unfinished']['issues']} issue(s), {money(d['unfinished']['usd'])}")
+    b = d["bug_issues"]
+    if b["issues"]:
+        out.append(f"bug issues (no merge logged): {b['issues']}, median {money(b['per_issue_usd']['median'])}, "
+                   f"sum {money(b['per_issue_usd']['sum'])}")
     out.append(f"orch sessions: {money(d['orch']['usd'])} ({money(d['orch']['spread_over_finished_usd'])} charged to finished tasks)")
     w = d["relaunch_waste"]
     out.append("relaunch waste: " + "  ".join(f"{k} {v['sessions']} session(s) {money(v['usd'])}" for k, v in w.items()))
