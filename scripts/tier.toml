@@ -16,6 +16,18 @@ max_subsystems   = 1      # one subsystem
 # ... and the user is around, or the job is quick.
 max_unattended_minutes = 45
 
+[plain_route]
+# OPT-IN (quota-cost): with HARNESS_TIER_PLAIN_ROUTE=1, `decide` sends a job that is no fleet job, asks for no review
+# and stays inside ALL of these limits to ONE plain session ("direct": a branch and a PR) even when it runs unattended,
+# instead of a lane (PRD + child issue + Opus review). Unset or 0 = off (the shipped default): nothing changes.
+# The limits are the bench's MEASURED medium job (bench/archive: ~630 lines, 13 files, 2 subsystems, 9 issues of
+# work), the largest size measured with plain both cheaper ($1.20 vs $5.14-5.97 harness) and as good (all hidden
+# tests pass, every arm). max_criteria stays under the fleet floor (min_criteria 16).
+max_criteria      = 15
+max_changed_lines = 650
+max_files         = 13
+max_subsystems    = 2
+
 [fleet]
 # The work will not fit one session when ANY of these holds.
 min_criteria     = 16     # more than ~15 acceptance criteria

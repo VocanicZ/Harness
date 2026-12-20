@@ -676,4 +676,24 @@ for spec in "decide --criteria" "decide --lines" "decide --prefer" "overlap --fi
   assert_no "…gives no write-$opt=-x advice" grep -qF "looks like an option" <<<"$space"
   assert_eq "$space" "$equals" "…and the = form's own message"
 done
+
+# ── quota-cost: opt-in plain route (HARNESS_TIER_PLAIN_ROUTE) ─────────────────────────────────────
+# Off by default: every case above ran with it unset. On, a job inside [plain_route] (the measured medium bench size)
+# that is not a fleet job and asks for no review goes to one plain session ("direct") even when unattended.
+unset HARNESS_TIER_PLAIN_ROUTE
+assert_eq "$(d --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended | jq_ 'd["tier"]')" lane "plain route OFF: small unattended job of unknown length -> lane (unchanged)"
+pr(){ HARNESS_TIER_PLAIN_ROUTE=1 H tier decide --json "$@"; }
+assert_eq "$(pr --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended | jq_ 'd["tier"]')" direct "plain route ON: small unattended job -> direct"
+assert_eq "$(pr --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended --minutes 90 | jq_ 'd["tier"]')" direct "plain route ON: unattended 90 min -> direct"
+assert_eq "$(pr --criteria 15 --lines 650 --files 13 --subsystems 2 --unattended | jq_ 'd["tier"]')" direct "plain route ON: exactly at every plain_route limit -> direct"
+assert_eq "$(pr --criteria 9 --lines 600 --files 12 --subsystems 2 | jq_ 'd["tier"]')" direct "plain route ON: over direct limits, user around, within plain_route -> direct"
+assert_eq "$(pr --criteria 4 --lines 651 --files 3 --subsystems 1 --unattended | jq_ 'd["tier"]')" lane "plain route ON: 651 lines -> lane"
+assert_eq "$(pr --criteria 4 --lines 80 --files 14 --subsystems 1 --unattended | jq_ 'd["tier"]')" lane "plain route ON: 14 files -> lane"
+assert_eq "$(pr --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended --wants-review | jq_ 'd["tier"]')" lane "plain route ON: review wanted still -> lane"
+assert_eq "$(pr --criteria 16 --lines 80 --files 3 --subsystems 1 | jq_ 'd["tier"]')" fleet "plain route ON: 16 criteria still -> fleet"
+assert_eq "$(pr --criteria 5 --lines 80 --files 3 --subsystems 1 --unattended --minutes 240 | jq_ 'd["tier"]')" fleet "plain route ON: hours unattended still -> fleet"
+assert_ok "plain route ON: the reason names the switch" has 'HARNESS_TIER_PLAIN_ROUTE' "$(pr --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended | jq_ 'd["reason"]')"
+assert_eq "$(HARNESS_TIER_PLAIN_ROUTE=0 H tier decide --json --criteria 3 --lines 80 --files 3 --subsystems 1 --unattended | jq_ 'd["tier"]')" lane "HARNESS_TIER_PLAIN_ROUTE=0 is off (the one-step rollback)"
+assert_eq "$(H tier thresholds | jq_ 'd["plain_route"]["max_changed_lines"]')" 650 "tier.toml ships [plain_route] max_changed_lines = 650"
+
 finish
