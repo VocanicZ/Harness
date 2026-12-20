@@ -150,4 +150,19 @@ assert_ok "an answer (here the environment's) is what init writes" cfg_has "$RUN
 assert_eq "$(STATE_DIR="$RUN_DIR/init-codex/.harness" bash -c 'source "$1"; cli_load codex; role_setting implementer model; echo "|$(lane_model_effort hz-main-i1 /nonexistent)"' _ "$ROOT/scripts/lib.sh" 2>/dev/null)" \
   "|"$'\t' "a codex fleet loading that config launches with the CLI's own model and effort"
 
+echo "=== quota-cost: HARNESS_MODEL_TRIAGE (opt-in) moves bug triage only ==="
+tw="$(wd)"
+unset HARNESS_MODEL_TRIAGE
+assert_eq "$(lane_model_effort "$(sess_bug acme/widget 9 triage)" "$tw" | cut -f1)" opus "unset: triage keeps the Manager model"
+HARNESS_MODEL_TRIAGE=""
+assert_eq "$(lane_model_effort "$(sess_bug acme/widget 9 triage)" "$tw" | cut -f1)" opus "empty: triage keeps the Manager model"
+HARNESS_MODEL_TRIAGE=sonnet
+assert_eq "$(lane_model_effort "$(sess_bug acme/widget 9 triage)" "$tw" | cut -f1)" sonnet "set: triage takes HARNESS_MODEL_TRIAGE"
+assert_eq "$(lane_model_effort "$(sess_bug acme/fix-it 9 triage)" "$tw" | cut -f1)" sonnet "set: triage in a -fix repo too"
+assert_eq "$(lane_model_effort "$(sess_bug acme/widget 9 fix)" "$tw" | cut -f1)" sonnet "a bug FIX keeps the Implementer model"
+assert_eq "$(lane_model_effort "$(sess_orch main 42)" "$tw" | cut -f1)" opus "an orch lane keeps the Manager model"
+echo "model=haiku" > "$tw/.harness-lane"
+assert_eq "$(lane_model_effort "$(sess_bug acme/widget 9 triage)" "$tw" | cut -f1)" haiku "a worktree hook's .harness-lane still wins"
+rm -f "$tw/.harness-lane"; unset HARNESS_MODEL_TRIAGE
+
 finish

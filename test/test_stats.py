@@ -1812,6 +1812,80 @@ def test_dash_led_option_value_after_a_space_is_named_and_the_equals_form_sugges
     assert r.returncode == 0, r.stderr
 
 
+# --- stats.py cost: list-price $ per finished task ---------------------------------------------------
+def _cost_events():
+    S = "claude-sonnet-5-5"
+    def end(sess, kind, issue=None, prd=7, out=1000, cr=1_000_000, cc=10_000, ts="2026-12-01T01:00:00Z"):
+        e = {"ts": ts, "event": "session_end", "prefix": "hzx", "kind": kind, "session": sess, "prd": prd,
+             "usage": {S: {"input": 10, "output": out, "cache_read": cr, "cache_create": cc}}}
+        if issue is not None:
+            e["issue"] = issue
+        return e
+    L = lambda sess, issue, ts: {"ts": ts, "event": "launch", "prefix": "hzx", "kind": "impl", "issue": issue, "session": sess}
+    return [
+        L("a1", 1, "2026-12-01T00:00:00Z"), end("a1", "impl", 1),
+        {"ts": "2026-12-01T01:00:01Z", "event": "merged", "prefix": "hzx", "kind": "impl", "issue": 1},
+        L("a2", 1, "2026-12-01T02:00:00Z"), end("a2", "impl", 1, out=0, cr=0, cc=1000, ts="2026-12-01T02:01:00Z"),   # relaunched after merge
+        L("b1", 2, "2026-12-01T00:00:00Z"), end("b1", "impl", 2, out=3000),
+        end("r2", "review", 2, out=500, ts="2026-12-01T03:00:00Z"),
+        {"ts": "2026-12-01T03:00:01Z", "event": "merged", "prefix": "hzx", "kind": "impl", "issue": 2},
+        L("c1", 3, "2026-12-01T00:00:00Z"), end("c1", "impl", 3),                                                # never merged
+        end("o1", "orch", None, out=2000, cr=0, cc=0),                                                           # PRD 7's orch
+    ]
+
+
+def _usd(out=0, cr=0, cc=0, inp=0):   # Sonnet 5.5 list price: forecast.PRICE["sonnet"]
+    return (inp * 2 + out * 10 + cr * 0.1 + cc * 2.5) / 1e6
+
+
+def test_cost_charges_sessions_to_their_merged_issue_and_spreads_orch():
+    d = st.task_cost(_cost_events())
+    assert d["finished_tasks"] == 2, d
+    orch = _usd(inp=10, out=2000)
+    t1 = _usd(inp=10, out=1000, cr=1_000_000, cc=10_000) + _usd(inp=10, cc=1000) + orch / 2
+    t2 = _usd(inp=10, out=3000, cr=1_000_000, cc=10_000) + _usd(inp=10, out=500, cr=1_000_000, cc=10_000) + orch / 2
+    assert abs(d["per_task_usd"]["sum"] - (t1 + t2)) < 1e-3, (d["per_task_usd"], t1 + t2)
+    assert d["per_task_sessions"]["sum"] == 4, d["per_task_sessions"]
+    assert abs(d["orch"]["spread_over_finished_usd"] - orch) < 1e-4, d["orch"]
+
+
+def test_cost_token_kinds_sum_to_the_total():
+    d = st.task_cost(_cost_events())
+    assert abs(sum(d["usd_by_token_kind"].values()) - d["usd_total"]) < 1e-3, d
+    assert d["usd_by_token_kind"]["cache_read"] > d["usd_by_token_kind"]["input"], d["usd_by_token_kind"]
+
+
+def test_cost_counts_unfinished_and_relaunch_waste():
+    d = st.task_cost(_cost_events())
+    assert d["unfinished"]["issues"] == 1, d["unfinished"]
+    assert abs(d["unfinished"]["usd"] - _usd(inp=10, out=1000, cr=1_000_000, cc=10_000)) < 1e-4, d["unfinished"]
+    w = d["relaunch_waste"]
+    assert w["launched_after_merge"]["sessions"] == 1 and abs(w["launched_after_merge"]["usd"] - _usd(inp=10, cc=1000)) < 1e-4, w
+    assert w["launched_after_goal_met"]["sessions"] == 0, w
+
+
+def test_cost_cli_reads_an_events_file_and_prints_json_and_text():
+    d = tempfile.mkdtemp()
+    try:
+        p = os.path.join(d, "events.jsonl")
+        with open(p, "w") as fh:
+            fh.write("\n".join(json.dumps(e) for e in _cost_events()) + "\n")
+        rc, out = run(["cost", "--events", p, "--json"])
+        assert rc == 0 and json.loads(out)["finished_tasks"] == 2, out
+        rc, out = run(["cost", "--events", p])
+        assert rc == 0 and "finished tasks: 2" in out and "relaunch waste" in out, out
+        rc, out = run(["cost", "--events", p, "--fleet", "nope", "--json"])
+        assert rc == 0 and json.loads(out)["finished_tasks"] == 0, out
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_cost_missing_events_file_is_a_usage_error():
+    stats = os.path.join(HERE, "..", "scripts", "stats.py")
+    r = subprocess.run([sys.executable, stats, "cost", "--events", "/nonexistent/events.jsonl"], capture_output=True, text=True)
+    assert r.returncode == 2 and "does not exist" in r.stderr, (r.returncode, r.stderr)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

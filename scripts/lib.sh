@@ -278,8 +278,12 @@ role_setting(){ local k
 # worktree hook's own (.harness-lane; for the model also a pin the CLI keeps outside it, cli_pinned_model),
 # then its role's (role_setting), then '' — the --model/--effort in HARNESS_<CLI>_FLAGS, or the CLI's
 # default. Whatever it names, the adapter puts in place of the flags' own (_cli_flags).
+# quota-cost: a bug TRIAGE lane (a Manager) takes HARNESS_MODEL_TRIAGE before the Manager model when that is set and
+# non-empty (e.g. sonnet: triage sessions are short reads, and on opus they were ~2% of a host's spend). Unset or empty
+# changes nothing: triage keeps the Manager model.
 lane_model_effort(){ local model effort role; role="$(sess_role "$1")"
   model="$(lane_setting "$2" model)"; [[ -n "$model" ]] || model="$(cli_pinned_model "$2")"
+  [[ -n "$model" || -z "${HARNESS_MODEL_TRIAGE:-}" || ! "${1#"$HARNESS_SESS_PREFIX"-}" =~ ^bug-.+-triage$ ]] || model="$HARNESS_MODEL_TRIAGE"
   [[ -n "$model" ]] || model="$(role_setting "$role" model)"
   effort="$(lane_setting "$2" effort)"; [[ -n "$effort" ]] || effort="$(role_setting "$role" effort)"
   printf '%s\t%s\n' "$model" "$effort"; }
