@@ -23,6 +23,27 @@ assert_eq "$(bug_phase 7)" "fix" "bug-triaged -> fix phase"
 _bug_labels(){ echo "bug,bug-triaged,agent-working"; }
 assert_eq "$(bug_phase 7)" "fix" "bug-triaged wins when both labels present (already past triage)"
 
+# ── quota-cost: opt-in one-session bug path (HARNESS_BUG_ONE_SESSION) ──────────
+unset HARNESS_BUG_ONE_SESSION HARNESS_LABEL_BUG_SMALL
+_bug_labels(){ echo "bug,bug-small"; }
+assert_eq "$(bug_phase 7)" "triage" "one-session OFF (unset): a bug-small bug still triages"
+assert_eq "$(HARNESS_BUG_ONE_SESSION=0 bug_phase 7)" "triage" "HARNESS_BUG_ONE_SESSION=0 is off (the rollback)"
+assert_eq "$(HARNESS_BUG_ONE_SESSION=1 bug_phase 7)" "fix" "one-session ON: a bug-small bug goes straight to the fix session"
+_bug_labels(){ echo "bug"; }
+assert_eq "$(HARNESS_BUG_ONE_SESSION=1 bug_phase 7)" "triage" "one-session ON: a bug without bug-small still triages"
+assert_eq "$(HARNESS_BUG_ONE_SESSION=all bug_phase 7)" "fix" "one-session all: every bug goes straight to the fix session"
+_bug_labels(){ echo "bug,tiny"; }
+assert_eq "$(HARNESS_BUG_ONE_SESSION=1 HARNESS_LABEL_BUG_SMALL=tiny bug_phase 7)" "fix" "HARNESS_LABEL_BUG_SMALL names the small label"
+_bug_labels(){ echo "bug,bug-small-ish"; }
+assert_eq "$(HARNESS_BUG_ONE_SESSION=1 bug_phase 7)" "triage" "a label that only starts with bug-small does not count"
+OS="$RUN_DIR/one-session.txt"
+render "$HERE/../prompts/_bug_one_session.md" ISSUE=42 SLUG=acme/widget LABEL_WORKING=agent-working > "$OS"
+assert_ok "one-session preamble: says no triage ran" grep -q 'NO triage session ran' "$OS"
+assert_ok "one-session preamble: closes a non-bug with a comment, no code" grep -q 'Close the' "$OS"
+assert_ok "one-session preamble: keys rendered (no {{...}} left)" bash -c '! grep -q "{{" "$1"' _ "$OS"
+assert_ok "one-session preamble: names the issue" grep -q 'gh issue edit 42 -R acme/widget' "$OS"
+_bug_labels(){ echo "bug"; }
+
 # ── bug-triage.md contract: refine + flip label IN PLACE, no code, no fan-out ─
 TRI="$RUN_DIR/triage.txt"
 render "$HERE/../prompts/bug-triage.md" \
@@ -157,6 +178,22 @@ assert_no "drive_bug(bug-triaged): does NOT use the bare unqualified bug-i42 pat
 
 assert_ok "triage and fix are TWO DISTINCT sessions" \
   bash -c "[[ -n '$sess_triage' && -n '$sess_fix' && '$sess_triage' != '$sess_fix' ]]"
+
+# quota-cost: one-session bug path — a bug-small bug with HARNESS_BUG_ONE_SESSION=1 skips triage: ONE fix session,
+# bug-fix.md with the one-session preamble on top; off (unset) it still triages.
+stub_bug; _bug_labels(){ echo "bug,bug-small"; }
+HARNESS_BUG_ONE_SESSION=1 drive_bug 42 >/dev/null 2>&1
+assert_ok "one-session ON: launches the fix session directly" grep -qE '^launch_claude .*-fix$' "$CALLS"
+assert_no "one-session ON: no triage session" grep -qE '^launch_claude .*-triage$' "$CALLS"
+assert_ok "one-session ON: renders the one-session preamble" grep -q 'render .*prompts/_bug_one_session.md' "$CALLS"
+assert_ok "one-session ON: and bug-fix.md" grep -q 'render .*prompts/bug-fix.md' "$CALLS"
+stub_bug; _bug_labels(){ echo "bug,bug-small"; }
+drive_bug 42 >/dev/null 2>&1
+assert_ok "one-session OFF: still a triage session" grep -qE '^launch_claude .*-triage$' "$CALLS"
+assert_no "one-session OFF: no preamble" grep -q '_bug_one_session.md' "$CALLS"
+stub_bug; _bug_labels(){ echo "bug-triaged"; }
+HARNESS_BUG_ONE_SESSION=all drive_bug 42 >/dev/null 2>&1
+assert_no "one-session ON: an already-triaged bug gets no preamble" grep -q '_bug_one_session.md' "$CALLS"
 
 # #214: a triage the pool ran can hand the bug over before its own reap drops the triage worktree,
 # so the fix spawn clears it — unless that triage session is somehow still live.

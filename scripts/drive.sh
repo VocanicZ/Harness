@@ -719,6 +719,12 @@ spawn_bug(){
     LABEL_BUG="$HARNESS_LABEL_BUG" LABEL_BUG_TRIAGED="$HARNESS_LABEL_BUG_TRIAGED" HANDOFF="$handoff" CHURN="$(churn_prompt_block "$issue")" \
     WINDOWS_RTDD="$(windows_block _windows_rtdd.md ISSUE="$issue" SLUG="$SLUG")" \
     SWARM="$HARNESS_SWARM" SWARM_SUITE="$(swarm_suite_cmd)" > "$wd/.harness-task.md"
+  # quota-cost: a fix with no triage behind it (HARNESS_BUG_ONE_SESSION) gets the one-session preamble on top.
+  if [[ "$phase" == fix && "$tmpl" == bug-fix.md ]] && ! [[ ",$(_bug_labels "$issue")," == *",$HARNESS_LABEL_BUG_TRIAGED,"* ]]; then
+    { render "$PROMPTS_DIR/_bug_one_session.md" ISSUE="$issue" SLUG="$SLUG" LABEL_WORKING="$HARNESS_LABEL_WORKING"
+      cat "$wd/.harness-task.md"; } > "$wd/.harness-task.md.new" && mv "$wd/.harness-task.md.new" "$wd/.harness-task.md"
+    log "bug #$issue: one-session path (HARNESS_BUG_ONE_SESSION), no triage session"
+  fi
   launch_claude "$(sess_bug "$SLUG" "$issue" "$phase")" "$wd"
 }
 
