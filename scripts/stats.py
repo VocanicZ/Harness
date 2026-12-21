@@ -1628,6 +1628,162 @@ def _explicit_log_error(path, kind="an events file"):
     return None
 
 
+# --- cost per finished task (quota-cost) ------------------------------------------------------------
+# `stats.py cost`: list-price $ per FINISHED task, where a finished task is an issue with a `merged` event. Every
+# session_end that names the issue (impl, review, bug-fix, bug-triage) is charged to it; an orch session (it names a
+# PRD, no issue) is spread evenly over the merged issues of its PRD. Also reports what never finished (issues with
+# spend and no merge) and two kinds of plain relaunch waste: an issue lane launched after its issue had merged, or
+# after its goal was already met. Prices are forecast.py's table (_usage_cost), as everywhere else in this file.
+# A bug lane (bug-triage / bug-fix) closes its issue through a PR, but the engine logs no `merged` event for it and
+# no goal_met, so the log alone cannot tell a fixed bug from an abandoned one: an issue with only bug sessions is
+# reported apart (`bug_issues`), never counted as unfinished.
+COST_PARTS = ("input", "output", "cache_read", "cache_create")
+
+
+def _part_cost(usage, part):
+    """$ of one token kind of a folded usage (the other kinds zeroed), so the four parts sum to the total."""
+    one = {}
+    for model, u in (usage or {}).items():
+        row = {k: 0 for k in COST_PARTS}
+        row[part] = int(u.get(part) or 0)
+        if part == "cache_create" and u.get(CACHE_1H):
+            row[CACHE_1H] = int(u[CACHE_1H])
+        one[model] = row
+    return _usage_cost(one)[0]
+
+
+def _dist(vals):
+    vals = sorted(vals)
+    if not vals:
+        return {"n": 0}
+    pick = lambda q: vals[min(len(vals) - 1, int(q * (len(vals) - 1) + 0.5))]
+    return {"n": len(vals), "median": round(pick(0.5), 4), "mean": round(sum(vals) / len(vals), 4),
+            "p90": round(pick(0.9), 4), "sum": round(sum(vals), 4)}
+
+
+def task_cost(events):
+    """The `stats.py cost` rollup over already-filtered events (see the block comment above)."""
+    merged_at = {}
+    for e in events:
+        if e.get("event") == "merged" and e.get("issue") is not None:
+            k = (e.get("prefix"), e["issue"])
+            merged_at[k] = min(merged_at.get(k, e.get("ts") or ""), e.get("ts") or "")
+    launched = {e["session"]: e.get("ts") or "" for e in events if e.get("event") == "launch" and e.get("session")}
+    goal_at = {}
+    for e in events:
+        if e.get("event") == "goal_satisfied" and e.get("issue") is not None:
+            k = (e.get("prefix"), e["issue"])
+            goal_at[k] = min(goal_at.get(k, e.get("ts") or ""), e.get("ts") or "")
+    issues, orch, parts, total = {}, {}, {p: 0.0 for p in COST_PARTS}, 0.0
+    waste = {"launched_after_merge": [0, 0.0], "launched_after_goal_met": [0, 0.0]}
+    for e in events:
+        if e.get("event") != "session_end" or not _has_tokens(e.get("usage")):
+            continue
+        u = e["usage"]
+        usd = _usage_cost(u)[0]
+        total += usd
+        for p in COST_PARTS:
+            parts[p] += _part_cost(u, p)
+        pfx = e.get("prefix")
+        if e.get("issue") is None:
+            if e.get("kind") == "orch" and e.get("prd") is not None:
+                o = orch.setdefault((pfx, e["prd"]), [0, 0.0])
+                o[0] += 1; o[1] += usd
+            continue
+        k = (pfx, e["issue"])
+        row = issues.setdefault(k, {"usd": 0.0, "sessions": 0, "prd": None, "tokens": {p: 0 for p in COST_PARTS},
+                                    "bug_only": True})
+        row["usd"] += usd; row["sessions"] += 1
+        row["bug_only"] = row["bug_only"] and str(e.get("kind") or "").startswith("bug-")
+        row["prd"] = row["prd"] if row["prd"] is not None else e.get("prd")
+        for model_u in u.values():
+            for p in COST_PARTS:
+                row["tokens"][p] += int(model_u.get(p) or 0)
+        t0 = launched.get(e.get("session"))
+        if e.get("kind") == "impl" and t0:
+            if k in merged_at and merged_at[k] <= t0:
+                waste["launched_after_merge"][0] += 1; waste["launched_after_merge"][1] += usd
+            elif k in goal_at and goal_at[k] <= t0:
+                waste["launched_after_goal_met"][0] += 1; waste["launched_after_goal_met"][1] += usd
+    done = {k: r for k, r in issues.items() if k in merged_at}
+    per_prd = {}
+    for (pfx, _), r in done.items():
+        per_prd[(pfx, r["prd"])] = per_prd.get((pfx, r["prd"]), 0) + 1
+    spread = 0.0
+    for k, r in done.items():
+        o = orch.get((k[0], r["prd"]))
+        r["orch_usd"] = o[1] / per_prd[(k[0], r["prd"])] if o else 0.0
+        spread += r["orch_usd"]
+    bugs = [r for k, r in issues.items() if k not in merged_at and r["bug_only"]]
+    open_rows = [r for k, r in issues.items() if k not in merged_at and not r["bug_only"]]
+    open_usd = sum(r["usd"] for r in open_rows)
+    orch_usd = sum(o[1] for o in orch.values())
+    fleets = {}
+    for k, r in done.items():
+        fleets.setdefault(k[0] or "?", []).append(r["usd"] + r["orch_usd"])
+    return {
+        "finished_tasks": len(done),
+        "definition": "a finished task is an issue with a `merged` event; its sessions' spend plus its share of its PRD's orch sessions",
+        "usd_total": round(total, 4),
+        "usd_by_token_kind": {p: round(v, 4) for p, v in parts.items()},
+        "per_task_usd": _dist([r["usd"] + r["orch_usd"] for r in done.values()]),
+        "per_task_tokens": {p: _dist([r["tokens"][p] for r in done.values()]) for p in COST_PARTS},
+        "per_task_sessions": _dist([r["sessions"] for r in done.values()]),
+        "per_fleet_task_usd": {f: _dist(v) for f, v in sorted(fleets.items())},
+        "unfinished": {"issues": len(open_rows), "usd": round(open_usd, 4)},
+        "bug_issues": {"issues": len(bugs), "sessions": sum(r["sessions"] for r in bugs),
+                       "per_issue_usd": _dist([r["usd"] for r in bugs]),
+                       "note": "bug lanes log no merge event: fixed and abandoned bugs are not told apart here"},
+        "orch": {"usd": round(orch_usd, 4), "spread_over_finished_usd": round(spread, 4)},
+        "relaunch_waste": {k: {"sessions": n, "usd": round(v, 4)} for k, (n, v) in waste.items()},
+    }
+
+
+def render_cost(d):
+    def money(x):
+        return f"${x:,.2f}"
+    out = [f"finished tasks: {d['finished_tasks']}  ({d['definition']})",
+           f"total spend in range: {money(d['usd_total'])}  by token kind: "
+           + "  ".join(f"{p} {money(v)}" for p, v in d["usd_by_token_kind"].items())]
+    p = d["per_task_usd"]
+    if p["n"]:
+        out.append(f"per finished task: median {money(p['median'])}  mean {money(p['mean'])}  p90 {money(p['p90'])}")
+        out.append("  tokens (median): " + "  ".join(f"{k} {int(v['median']):,}" for k, v in d["per_task_tokens"].items()))
+        out.append(f"  sessions (median): {d['per_task_sessions']['median']:g}")
+    for f, v in d["per_fleet_task_usd"].items():
+        out.append(f"  fleet {f}: {v['n']} task(s), median {money(v['median'])}, sum {money(v['sum'])}")
+    out.append(f"never finished: {d['unfinished']['issues']} issue(s), {money(d['unfinished']['usd'])}")
+    b = d["bug_issues"]
+    if b["issues"]:
+        out.append(f"bug issues (no merge logged): {b['issues']}, median {money(b['per_issue_usd']['median'])}, "
+                   f"sum {money(b['per_issue_usd']['sum'])}")
+    out.append(f"orch sessions: {money(d['orch']['usd'])} ({money(d['orch']['spread_over_finished_usd'])} charged to finished tasks)")
+    w = d["relaunch_waste"]
+    out.append("relaunch waste: " + "  ".join(f"{k} {v['sessions']} session(s) {money(v['usd'])}" for k, v in w.items()))
+    return "\n".join(out)
+
+
+def cmd_cost(argv):
+    import argparse
+    ap = arg_parser(prog="harness stats cost", description="list-price $ per finished (merged) task")
+    ap.add_argument("-R", "--repo", type=repo_arg)
+    ap.add_argument("--since", type=since_arg, help="7d, 24h, 30m or YYYY-MM-DD (default: all)")
+    ap.add_argument("--fleet", type=fleet_arg, help="session prefix")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--events", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    err = _explicit_log_error(a.events)
+    if err:
+        ap.error(f"argument --events: {err}")
+    bad = [0]
+    evs = filter_events(load_events(a.events, bad), a.since, a.fleet, a.repo)
+    if bad[0]:
+        print(f"harness stats: skipped {bad[0]} event line(s) that could not be parsed; totals exclude them", file=sys.stderr)
+    d = task_cost(evs)
+    _print_report(json.dumps(d, indent=2) if a.json else render_cost(d))
+    return 0
+
+
 def cmd_report(argv):
     import argparse
     ap = arg_parser(prog="harness stats", description="Harness event-log report (#185)")
@@ -1982,6 +2138,8 @@ def main(argv=None):
         return cmd_mismatches(rest)
     if cmd == "backfill":
         return cmd_report(["--backfill"] + rest)
+    if cmd == "cost":          # list-price $ per finished (merged) task
+        return cmd_cost(rest)
     if cmd == "report":
         return cmd_report(rest)
     return cmd_report(argv)

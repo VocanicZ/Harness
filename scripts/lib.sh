@@ -278,8 +278,12 @@ role_setting(){ local k
 # worktree hook's own (.harness-lane; for the model also a pin the CLI keeps outside it, cli_pinned_model),
 # then its role's (role_setting), then '' — the --model/--effort in HARNESS_<CLI>_FLAGS, or the CLI's
 # default. Whatever it names, the adapter puts in place of the flags' own (_cli_flags).
+# quota-cost: a bug TRIAGE lane (a Manager) takes HARNESS_MODEL_TRIAGE before the Manager model when that is set and
+# non-empty (e.g. sonnet: triage sessions are short reads, and on opus they were ~2% of a host's spend). Unset or empty
+# changes nothing: triage keeps the Manager model.
 lane_model_effort(){ local model effort role; role="$(sess_role "$1")"
   model="$(lane_setting "$2" model)"; [[ -n "$model" ]] || model="$(cli_pinned_model "$2")"
+  [[ -n "$model" || -z "${HARNESS_MODEL_TRIAGE:-}" || ! "${1#"$HARNESS_SESS_PREFIX"-}" =~ ^bug-.+-triage$ ]] || model="$HARNESS_MODEL_TRIAGE"
   [[ -n "$model" ]] || model="$(role_setting "$role" model)"
   effort="$(lane_setting "$2" effort)"; [[ -n "$effort" ]] || effort="$(role_setting "$role" effort)"
   printf '%s\t%s\n' "$model" "$effort"; }
@@ -741,7 +745,19 @@ _bug_labels(){ gh issue view "$1" -R "$SLUG" --json labels -q '[.labels[].name]|
 _bug_state(){  gh issue view "$1" -R "$SLUG" --json state  -q '.state' 2>/dev/null; }
 # fix if already bug-triaged (wins even when `bug` lingers), else triage. The result picks
 # the prompt template AND the session phase suffix, so the two phases never share a session.
-bug_phase(){ case ",$(_bug_labels "$1")," in *",$HARNESS_LABEL_BUG_TRIAGED,"*) echo fix;; *) echo triage;; esac; }
+bug_phase(){ local l; l=",$(_bug_labels "$1"),"
+  case "$l" in *",$HARNESS_LABEL_BUG_TRIAGED,"*) echo fix; return 0;; esac
+  if bug_one_session "$l"; then echo fix; else echo triage; fi; }
+# bug_one_session <,labels,> — quota-cost, OPT-IN: rc 0 when an untriaged bug skips the triage session and goes straight
+# to ONE fix session that triages itself (prompts/_bug_one_session.md). HARNESS_BUG_ONE_SESSION unset/empty/0 = off (the
+# shipped default; unsetting it is the rollback); 1/true/yes/on = only bugs labelled HARNESS_LABEL_BUG_SMALL (default
+# bug-small, set by whoever files a bug whose fix looks small); all = every bug. Measured on one host: a triage session
+# cost ~$0.98 (Opus) of a bug's ~$2.22 median.
+bug_one_session(){ case "$(printf '%s' "${HARNESS_BUG_ONE_SESSION:-}" | tr '[:upper:]' '[:lower:]')" in
+    all) return 0 ;;
+    1|true|yes|on) [[ "$1" == *",${HARNESS_LABEL_BUG_SMALL:-bug-small},"* ]] ;;
+    *) return 1 ;;
+  esac; }
 # Which repo holds bug #n + where its session runs. Single: the one repo, in PROJECT_ROOT.
 # Back-compat ONLY for a BARE number (#37): the lane now carries the repo in the claim token
 # (_bug_ref_repo splits it directly), so this rescan no longer drives routing —

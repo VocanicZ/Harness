@@ -116,6 +116,7 @@ def _huge_number(text, err):
 # Every threshold tier.py reads: (section, key) -> "count" (an integer >= 1: a limit of 0 would be crossed by
 # every piece of work, or never) or "amount" (a finite number >= 0: a time or a price, where 0 is a fair base).
 COUNTS = {"direct": ("max_criteria", "max_changed_lines", "max_files", "max_subsystems", "max_unattended_minutes"),
+          "plain_route": ("max_criteria", "max_changed_lines", "max_files", "max_subsystems"),
           "fleet": ("min_criteria", "min_subsystems", "min_workstreams", "min_pool", "min_unattended_minutes")}
 AMOUNTS = {"estimate": ("direct_minutes_base", "direct_minutes_per_criterion", "direct_usd_base",
                         "direct_usd_per_criterion", "fleet_minutes_base", "fleet_minutes_per_criterion",
@@ -185,9 +186,15 @@ def noun(n, one, many=None):
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
+def plain_route_on():
+    """HARNESS_TIER_PLAIN_ROUTE (quota-cost, opt-in): on for 1/true/yes/on; unset, empty, 0 or anything else = off."""
+    return os.environ.get("HARNESS_TIER_PLAIN_ROUTE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def decide(cfg, criteria, lines, files, subsystems, workstreams=1, pool=1, minutes=None,
-           user_around=True, wants_review=False, multi_step_plan=False, prefer=None):
+           user_around=True, wants_review=False, multi_step_plan=False, prefer=None, plain_route=None):
     d, f = cfg["direct"], cfg["fleet"]
+    plain_route = plain_route_on() if plain_route is None else plain_route
     fleet_why = []
     if criteria >= f["min_criteria"]:
         fleet_why.append(f"{noun(criteria, 'acceptance criterion', 'acceptance criteria')} (>= {f['min_criteria']})")
@@ -209,8 +216,15 @@ def decide(cfg, criteria, lines, files, subsystems, workstreams=1, pool=1, minut
     if subsystems > d["max_subsystems"]:
         over.append(f"{noun(subsystems, 'subsystem')} (> {d['max_subsystems']})")
     quick = user_around or (minutes is not None and minutes < d["max_unattended_minutes"])
+    pr = cfg.get("plain_route") or {}
+    in_plain = bool(pr) and (criteria <= pr["max_criteria"] and lines <= pr["max_changed_lines"]
+                             and files <= pr["max_files"] and subsystems <= pr["max_subsystems"])
     if fleet_why:
         tier, why = "fleet", "will not fit one session: " + "; ".join(fleet_why)
+    elif plain_route and in_plain and not wants_review and (over or not quick):
+        tier, why = "direct", ("one plain session (HARNESS_TIER_PLAIN_ROUTE): inside the [plain_route] limits, the "
+                               "measured size where one session was cheaper than the fleet with the same quality"
+                               + ("; over the direct limits: " + "; ".join(over) if over else "; runs unattended"))
     elif over:
         tier, why = "lane", "fits one session but is over the direct limits: " + "; ".join(over)
     elif wants_review:
