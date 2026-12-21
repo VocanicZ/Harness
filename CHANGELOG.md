@@ -4,6 +4,14 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### Opt-in cost switches, all OFF by default, and `harness stats cost` (#1302)
+
+- **Every new switch is OFF by default: with none of them set, the fleet behaves exactly as before.** To turn one off again, unset it (or set it to `0`). That is the whole rollback.
+- `HARNESS_TIER_PLAIN_ROUTE=1`: `harness tier decide` sends a job inside `[plain_route]` of `scripts/tier.toml` (≤15 criteria, ≤650 changed lines, ≤13 files, ≤2 subsystems) to ONE plain session (`direct`), even unattended, instead of a lane. Fleet reasons and review requests still win. The limits are the bench's measured medium job: plain $1.20 vs Harness $5.14-5.97, with the same hidden-test result.
+- `HARNESS_BUG_ONE_SESSION=1` (bugs labelled `HARNESS_LABEL_BUG_SMALL`, default `bug-small`) or `=all` (every bug): the bug skips the separate triage session. ONE fix session triages it first (`prompts/_bug_one_session.md`): it closes a non-bug with a comment, or writes the repro and acceptance and then fixes it test-first.
+- `HARNESS_MODEL_TRIAGE`: the model for bug-triage lanes. Unset keeps the manager model (Opus), as before.
+- `harness stats cost [-R repo] [--since D] [--fleet F] [--json]`: list-price $ per finished (merged) task, split into input, output, cache read and cache write. It shows orchestration spread over each PRD's tasks, unfinished work, relaunch waste and bug issues apart.
+
 ### The Windows full-suite run lists each file's time, and a script checks the cap markers against it (#1298)
 
 - `test/smoke/winsma/suite.sh` always lists run.sh's `TIME:` lines in its log, not only under `HX_VERBOSE=1`. `scripts/windows-caps.sh <log>` compares each `# harness-test-timeout-windows:` marker with the file's time there: it names a marker to raise (time over half the cap), one to lower (marker over 6x the time), and a marker-less file the cap ended (a hang). The PRD review runs it after the Windows suite and files the rows.
