@@ -222,4 +222,9 @@ echo "=== harness stats CLI ==="
 out="$(HARNESS_HOME="$HARNESS_HOME" bash "$HERE/../bin/harness" stats --since 2000-01-01 --json)"
 assert_ok "harness stats --json parses" python3 -c 'import json,sys; json.loads(sys.argv[1])' "$out"
 assert_ok "harness help lists stats" grep -q '^  stats ' <(bash "$HERE/../bin/harness" help)
+# `harness stats cost` reaches the cost view (v0.19.0 shipped it reachable only as `stats.py cost`)
+out="$(HARNESS_HOME="$HARNESS_HOME" bash "$HERE/../bin/harness" stats cost --json 2>&1)"
+assert_ok "harness stats cost --json parses" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert "finished_tasks" in d' "$out"
+assert_ok "harness stats cost (text) names finished tasks" grep -q 'finished tasks' <(HARNESS_HOME="$HARNESS_HOME" bash "$HERE/../bin/harness" stats cost 2>&1)
+assert_ok "harness help lists stats cost" grep -q 'stats cost' <(bash "$HERE/../bin/harness" help)
 finish
