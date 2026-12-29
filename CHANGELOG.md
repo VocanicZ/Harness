@@ -4,6 +4,11 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### A large PRD no longer leaves the task file empty (#1306)
+
+- `render()` handed every template value to `python3` on the command line, which Windows caps at 32,767 characters (Linux: 128 KiB per argument). A large PRD made the launch fail with `Argument list too long`, the task file stayed empty, and the worker claimed and dropped the same issue with nothing in the log. The values now go through a temporary file that is removed afterwards, and so does the issue answer that the pre-launch closed-issue check reads.
+- A failed render is logged with python's own error, and no lane is launched on it (implement, bug, orchestration and inject).
+
 ### Opt-in cost switches, all OFF by default, and `harness stats cost` (#1302)
 
 - **Every new switch is OFF by default: with none of them set, the fleet behaves exactly as before.** To turn one off again, unset it (or set it to `0`). That is the whole rollback.
