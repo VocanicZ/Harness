@@ -584,10 +584,10 @@ backoff_keys(){ local f k out=(); shopt -s nullglob
 # ages out (HARNESS_CLOSED_LIVE_SECS, default HARNESS_PRIORITY_POLL + 600): by then the snapshot reads CLOSED.
 # issue_json_state <json> — the `state` of a `gh issue view --json state,…` answer, upper-cased (OPEN, CLOSED); nothing for an empty or unreadable one.
 issue_json_state(){ python3 -c 'import json,sys
-try: d = json.loads(sys.argv[1])
+try: d = json.load(sys.stdin)   # stdin: an issue body overflows a command line (#1306)
 except ValueError: d = {}
 st = d.get("state") if isinstance(d, dict) else ""
-print(st.upper() if isinstance(st, str) else "")' "$1" 2>/dev/null; }
+print(st.upper() if isinstance(st, str) else "")' <<<"$1" 2>/dev/null; }
 closed_live_file(){ echo "$RUN_DIR/closedlive.$1"; }
 closed_live_mark(){ date +%s > "$(closed_live_file "$1")" 2>/dev/null || true; }
 closed_live_clear(){ rm -f "$(closed_live_file "$1")"; }
@@ -1986,13 +1986,16 @@ winsma_stale_tick(){ local f="$RUN_DIR/winsma-stale.stamp" now t sess wd m base
   return 0; }
 # {{skill:<name>}} — a skill the prompt names, as the configured CLI invokes it (cli_skill, #315).
 # cli_prereqs derives the skills it checks from these same tokens, so a prompt names a skill no other way.
-render(){ local tmpl="$1" n; shift
+render(){ local tmpl="$1" n vals rc=0; shift
   local -a sk=()
   for n in $(grep -ohE '\{\{skill:[A-Za-z0-9_.-]+\}\}' "$tmpl" "$(dirname "$tmpl")"/_*.md 2>/dev/null | sort -u); do
     n="${n#\{\{skill:}"; n="${n%\}\}}"; sk+=("skill:$n=$(cli_skill "$n")"); done
-  # MSYS2_ARG_CONV_EXCL (#686): Git Bash rewrites a KEY=/posix/path argument handed to a native python3 into KEY=C:\path, so a
-  # rendered prompt would not carry the path it was given (a POSIX one on Windows is /c/…, or /s/p7 in a test).
-  MSYS2_ARG_CONV_EXCL='*' python3 - "$(native_path "$tmpl")" "$@" "${sk[@]}" <<'PY'
+  # #1306: the values reach python3 in a file, never on its command line — native Windows caps a whole command line at 32,767
+  # characters (Linux one argument at 128 KiB) and a task file inlines a whole PRD. It also keeps Git Bash from rewriting a
+  # KEY=/posix/path value into KEY=C:\path (#686). printf is a builtin, so writing the file has no such limit.
+  vals="$(mktemp)" && printf '%s\0' "$@" "${sk[@]}" > "$vals" || {
+    log "render $tmpl failed: could not write its values file" >&2; rm -f "$vals"; return 1; }
+  python3 - "$(native_path "$tmpl")" "$(native_path "$vals")" <<'PY' || rc=$?
 import sys, re, os
 tmpl = open(sys.argv[1]).read()
 # {{> _part.md}} — a partial from the template's own dir, shared by several prompts so its text has
@@ -2003,7 +2006,8 @@ def part(m):
     except OSError: return m.group(0)
     return body.rstrip('\n') + '\n' if m.group(0).endswith('\n') else body
 tmpl = re.sub(r'{{>\s*([\w.-]+)\s*}}\n?', part, tmpl)
-kv = dict(a.split('=', 1) for a in sys.argv[2:])
+data = open(sys.argv[2], 'rb').read().decode('utf-8', 'surrogateescape')
+kv = dict(a.split('=', 1) for a in data.split('\0') if a)
 # #617: the task-file blocks sit alone on a line; a non-empty one is followed by a blank line, an empty one takes its line with it.
 for k in ('ORIGINAL_REQUEST', 'ISSUE_BLOCK', 'PRD_BLOCK', 'TASK_LINT'):
     v = kv.pop(k, '').rstrip('\n')
@@ -2013,7 +2017,10 @@ kv.setdefault('CHURN', '')   # #545: optional — a caller that passes no crash-
 tmpl = re.sub(r'^[ \t]*{{(WINDOWS_\w+)}}[ \t]*\n', lambda m: m.group(0) if kv.get(m.group(1)) else '', tmpl, flags=re.M)
 sys.stdout.write(re.sub(r'{{(\w+|skill:[\w.-]+)}}', lambda m: kv.get(m.group(1), m.group(0)), tmpl))
 PY
-}
+  rm -f "$vals"
+  # stderr: stdout is the rendered text. python3's own error is above this line.
+  (( rc == 0 )) || log "render $tmpl failed (python3 rc=$rc)" >&2
+  return "$rc"; }
 # fleet_login — the authenticated gh login, i.e. the identity every engine-trusted comment (round
 # markers, handoffs) must carry. Empty on failure; callers fail closed. Validated to GitHub's login
 # charset so it can be spliced into a jq filter.

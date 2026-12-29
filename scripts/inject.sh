@@ -53,7 +53,7 @@ render "$PROMPTS_DIR/inject.md" \
   OWNER="$HARNESS_OWNER" SPEC="$HARNESS_SPEC" PROMISE="$PROMISE" \
   LABEL_READY="$HARNESS_LABEL_READY" LABEL_PRD="$HARNESS_LABEL_PRD" \
   LABEL_WORKING="$HARNESS_LABEL_WORKING" LABEL_BLOCKED="$HARNESS_LABEL_BLOCKED" \
-  LABEL_REVIEWED="$HARNESS_LABEL_REVIEWED" > "$CHECKOUT/.harness-task.md"
+  LABEL_REVIEWED="$HARNESS_LABEL_REVIEWED" > "$CHECKOUT/.harness-task.md" || die "could not render the injector's task file"
 
 launch_claude "$sess" "$CHECKOUT"
 # Be honest about whether anything will pick the work up. A resident pool/lane claims it next
