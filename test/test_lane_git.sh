@@ -129,18 +129,11 @@ printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$BAD" > "$T/wf/git"
 PATH="$T/wf:$LB:$PATH" timeout 3 git --version >/dev/null 2>&1; assert_eq "$?" 124 "(control) command -v git behind a wrapper loops: timeout 124"
 
 echo "== the launch line keeps lane-bin first after a login shell replaced PATH =="
-if command -v tmux >/dev/null; then
-  mkdir -p "$T/lh" "$T/tm"; printf 'export PATH=/usr/local/bin:/usr/bin:/bin\n' > "$T/lh/.bash_profile"
-  ptm(){ env -u TMUX TMUX_TMPDIR="$T/tm" tmux -f /dev/null "$@"; }
-  # pane <line> — what a login shell in a private tmux server finds as `git` when <line> is typed, lane-bin on -e PATH
-  pane(){ local out="$T/which.$RANDOM" i
-    ptm new-session -d -s p -e "PATH=$LB:$PATH" -e "HOME=$T/lh" 'exec bash -l' || return 1
-    ptm send-keys -t p "$1 > $out" Enter
-    for i in $(seq 50); do [[ -s "$out" ]] && break; sleep 0.1; done
-    ptm kill-session -t p 2>/dev/null; cat "$out"; }
-  assert_no "(control) the bare line: the profile dropped lane-bin" test "$(pane 'command -v git')" = "$LB/git"
-  assert_eq "$(pane "$(ENGINE_DIR="$ROOT" lane_path_line 'command -v git')")" "$LB/git" "lane_path_line: git is lane-bin/git"
-fi
+mkdir -p "$T/lh"; printf 'export PATH=/usr/local/bin:/usr/bin:/bin\n' > "$T/lh/.bash_profile"
+# login <line> — what <line> finds in a login shell whose profile replaced a PATH that had lane-bin first, as a lane's pane does
+login(){ HOME="$T/lh" PATH="$LB:$PATH" bash -l -c "$1" 2>/dev/null; }
+assert_no "(control) the bare line: the profile dropped lane-bin" test "$(login 'command -v git')" = "$LB/git"
+assert_eq "$(login "$(ENGINE_DIR="$ROOT" lane_path_line 'command -v git')")" "$LB/git" "lane_path_line: git is lane-bin/git"
 assert_eq "$(ENGINE_DIR="$T/nowhere" lane_path_line 'exec x "a b"')" 'exec x "a b"' "no lane-bin dir: the line is unchanged"
 assert_ok "launch_agent types the line through lane_path_line" grep -qF 'sess_send_line "$sess" "$(lane_path_line "$line")"' "$ROOT/scripts/lib.sh"
 
