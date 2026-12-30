@@ -237,7 +237,8 @@ fake_tmux(){ export TMUXLOG="$RUN_DIR/tmux.$BASHPID"; : > "$TMUXLOG"
     return 0; }
   sleep(){ :; }; export -f tmux; }
 # typed_line <sess> — the line Harness typed into <sess> to start the agent.
-typed_line(){ awk -F'\t' -v s="$1" '$1 == "send-keys" && $3 == s && $4 != "-l" && $5 == "Enter" && NF == 5 { print $4; exit }' "$TMUXLOG"; }
+# The lane-bin PATH prefix lane_path_line puts in front is dropped (test_lane_git.sh covers it).
+typed_line(){ awk -F'\t' -v s="$1" '$1 == "send-keys" && $3 == s && $4 != "-l" && $5 == "Enter" && NF == 5 { print $4; exit }' "$TMUXLOG" | sed 's/^export PATH=[^;]*lane-bin:"\$PATH"; //'; }
 # sent_text <sess> — each line delivered to <sess> through cli_send.
 sent_text(){ awk -F'\t' -v s="$1" '$1 == "send-keys" && $3 == s && $4 == "-l" { print $5 }' "$TMUXLOG"; }
 # session_env_of <sess> — the -e K=V pairs <sess> was created with.

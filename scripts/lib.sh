@@ -2192,6 +2192,12 @@ lane_safe_env(){ local wd="$1" base=0 i n d names=() k v
   return 0; }
 lane_guard_env(){ [[ -d "$ENGINE_DIR/scripts/lane-bin" ]] || return 0
   SESSION_ENV+=(-e "PATH=$(posix_path "$ENGINE_DIR")/scripts/lane-bin:$PATH"); [[ -v HARNESS_COAUTHOR ]] && SESSION_ENV+=(-e "HARNESS_COAUTHOR=$HARNESS_COAUTHOR"); return 0; }
+# lane_path_line <line> — the launch line as it is typed into a pane. The pane's shell is a LOGIN shell, and its profile
+# (/etc/profile on Debian) replaces PATH, which drops the lane-bin entry lane_guard_env set with -e: no lane commit got
+# the trailer. So the line puts lane-bin first again, after the profile has run. No lane-bin in ENGINE_DIR: unchanged.
+lane_path_line(){ local q; [[ -d "$ENGINE_DIR/scripts/lane-bin" ]] || { printf '%s' "$1"; return 0; }
+  printf -v q '%q' "$(posix_path "$ENGINE_DIR")/scripts/lane-bin"
+  printf 'export PATH=%s:"$PATH"; %s' "$q" "$1"; }
 # task_context <issue> <issue-json> <worktree> [base-branch] — the blocks a lane's .harness-task.md carries so the lane
 # fetches nothing (#617). <issue-json> is the one `gh issue view --json labels,title,body,comments` answer
 # the caller already has. Sets TC_ISSUE (the issue body + comments), TC_REQUEST (the parent PRD's
@@ -2274,7 +2280,7 @@ launch_agent(){ local sess="$1" wd="$2" uuid resume=""
   ensure_usage_statusline "$wd"   # #194: the session's status line reports its usage windows
   model="$(lane_model_effort "$sess" "$wd")"; effort="${model#*$'\t'}"; model="${model%%$'\t'*}"
   line="$(cli_launch "$wd" "$uuid" "$model" "$effort")"
-  sess_send_line "$sess" "$line"
+  sess_send_line "$sess" "$(lane_path_line "$line")"
   _launch_first_input "$sess" "$effort"
   fi
   # #307: the model and effort this launch runs with, as the CLI's adapter reads them off its own line

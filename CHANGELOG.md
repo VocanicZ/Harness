@@ -4,6 +4,10 @@ Notable changes to Harness. Releases and their full notes: [GitHub Releases](htt
 
 ## Unreleased
 
+### Lane commits carry the Harness co-author line again
+
+- A tmux lane runs in a login shell whose profile can replace `PATH` (Debian's `/etc/profile` does), which dropped `scripts/lane-bin`: commits had no `Co-authored-by: Harness` line, and the `gh` guard and `harness-wait` were not on `PATH` either. The launch line now puts `lane-bin` first again.
+
 ### A large PRD no longer leaves the task file empty (#1306)
 
 - `render()` handed every template value to `python3` on the command line, which Windows caps at 32,767 characters (Linux: 128 KiB per argument). A large PRD made the launch fail with `Argument list too long`, the task file stayed empty, and the worker claimed and dropped the same issue with nothing in the log. The values now go through a temporary file that is removed afterwards, and so does the issue answer that the pre-launch closed-issue check reads.
